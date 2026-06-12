@@ -491,10 +491,15 @@ void EthernetInterface::addAddr(const AddressInfo& info)
     auto it = addrs.find(info.ifaddr);
     if (it == addrs.end())
     {
+        std::string addrStr = stdplus::toStr(info.ifaddr.getAddr());
+        bool isDhcpManagedGlobal = dhcpIsEnabled(info.ifaddr.getAddr()) &&
+                                   (info.scope == RT_SCOPE_UNIVERSE);
+        bool isIPv6Addr = addrStr.find(":") != std::string::npos;
+
         int idx = 0;
         if (origin == IP::AddressOrigin::Static)
         {
-            auto tmpAddr = stdplus::toStr(info.ifaddr.getAddr());
+            auto tmpAddr = addrStr;
             if (tmpAddr.find(":") != std::string::npos)
             {
                 idx = getProperIpIdx<IP::Protocol::IPv6>(ipv6IndexUsedList,
@@ -509,6 +514,27 @@ void EthernetInterface::addAddr(const AddressInfo& info)
         addrs.emplace(info.ifaddr, std::make_unique<IPAddress>(
                                        bus, std::string_view(objPath), *this,
                                        info.ifaddr, origin, idx));
+
+#if NSUPDATE_SUPPORT
+        if (isDhcpManagedGlobal && manager.get().initCompleted)
+        {
+            bool canSendHost = false;
+            if (isIPv6Addr && dhcp6Conf.has_value())
+            {
+                canSendHost = dhcp6Conf->sendHostNameEnabled();
+            }
+            else if (!isIPv6Addr && dhcp4Conf.has_value())
+            {
+                canSendHost = dhcp4Conf->sendHostNameEnabled();
+            }
+
+            if (canSendHost)
+            {
+                manager.get().getDNSConf().addInterfaceConf(interfaceName());
+                manager.get().getDNSConf().toRegister();
+            }
+        }
+#endif
     }
     else
     {
@@ -984,7 +1010,7 @@ void EthernetInterface::delIpIdx(std::string address, IP::Protocol protocolType)
 {
     if (protocolType == IP::Protocol::IPv4)
     {
-        for (int i = 0; i < IPV4_MAX_NUM; i++)
+        for (size_t i = 0; i < ipv4IndexUsedList.size(); i++)
         {
             if (ipv4IndexUsedList.at(i).value_or("0.0.0.0") == address)
             {
@@ -995,7 +1021,7 @@ void EthernetInterface::delIpIdx(std::string address, IP::Protocol protocolType)
     } // if
     else if (protocolType == IP::Protocol::IPv6)
     {
-        for (int i = 0; i < IPV6_MAX_NUM; i++)
+        for (size_t i = 0; i < ipv6IndexUsedList.size(); i++)
         {
             if (ipv6IndexUsedList.at(i).value_or("::") == address)
             {
@@ -1038,6 +1064,7 @@ ObjectPath EthernetInterface::neighbor(
     auto it = staticNeighbors.find(*addr);
     if (it == staticNeighbors.end())
     {
+	const bool isV4Neighbor = std::holds_alternative<stdplus::In4Addr>(*addr);
         it = std::get<0>(staticNeighbors.emplace(
             *addr, std::make_unique<Neighbor>(
                        bus, std::string_view(objPath), *this, *addr, *lladdr,
@@ -1045,10 +1072,8 @@ ObjectPath EthernetInterface::neighbor(
 #ifdef AMI_IP_ADVANCED_ROUTING_SUPPORT
         if (manager.get().initCompleted)
         {
-            manager.get().addReloadPostHook([&]() {
-                stdplus::In4Addr* inaddr =
-                    std::get_if<stdplus::In4Addr>(&(addr.value()));
-                if (inaddr != nullptr)
+                manager.get().addReloadPostHook([this, isV4Neighbor]() {
+                if (isV4Neighbor) 
                 {
                     execute("/usr/bin/ipv4-advanced-route.sh",
                             "ipv4-advanced-route.sh", interfaceName().c_str(),
@@ -1145,16 +1170,25 @@ bool EthernetInterface::dhcp4(bool value)
                     EthernetInterfaceIntf::staticNameServers(currentDNS);
                 }
             }
-            manager.get().addReloadPostHook([&]() {
-                for (auto& addr : addrs)
+	    ipv4IndexUsedList.clear();
+            ipv4IndexUsedList.assign(IPV4_MAX_NUM + 1, std::nullopt);
+            for (auto& [subnet, addr] : addrs)
+            {
+                if (addr->type() != IP::Protocol::IPv4)
                 {
-                    if (addr.second->type() == IP::Protocol::IPv4)
-                    {
-                        addr.second->deleteAddrInterface();
-                        break;
-                    }
+		    continue;
                 }
-            });
+
+		if (addr->origin() == IP::AddressOrigin::DHCP)
+                {
+                    addr->IPIfaces::origin(IP::AddressOrigin::Static);
+                }
+
+                if (addr->origin() == IP::AddressOrigin::Static)
+                {
+                    updateIpIndex(subnet, true);
+                }
+            }
         }
         EthernetInterfaceIntf::dhcp4(value);
         writeConfigurationFile();
@@ -1349,15 +1383,6 @@ size_t EthernetInterface::mtu(size_t value)
 bool EthernetInterface::nicEnabled(bool value)
 {
 #if ENABLE_BOND_SUPPORT
-    if (interfaceName() == bondIfcName)
-    {
-        lg2::error("Unable to enable/disable bond interface {IFACE}", "IFACE",
-                   interfaceName());
-        elog<InvalidArgument>(
-            Argument::ARGUMENT_NAME("IFACE"),
-            Argument::ARGUMENT_VALUE(interfaceName().c_str()));
-    }
-
     if (interfaceName() != bondIfcName &&
         manager.get().interfaces.find(bondIfcName) !=
             manager.get().interfaces.end())
@@ -1661,8 +1686,7 @@ ObjectPath EthernetInterface::createBond(std::string activeSlave,
                 "Bond cannot be enabled as VLAN is enabled"));
         }
 
-        if (intf->interfaceName() == activeSlave &&
-            !intf->EthernetInterfaceIntf::nicEnabled())
+        if (!intf->EthernetInterfaceIntf::nicEnabled())
         {
             log<level::ERR>(
                 fmt::format(
@@ -2367,8 +2391,6 @@ void EthernetInterface::writeConfigurationFile()
         {
             auto& dhcpv6 = config.map["DHCPv6"].emplace_back();
             dhcpv6["DUIDType"].emplace_back("link-layer");
-        }
-        {
             dhcpv6TimingParamWriteConfFile(config);
         }
         {
