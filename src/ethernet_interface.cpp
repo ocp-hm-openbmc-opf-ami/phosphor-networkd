@@ -1673,6 +1673,338 @@ ObjectPath EthernetInterface::createVLAN(uint16_t id)
 
     return ret;
 }
+
+ManagerObjectMap EthernetInterface::getFilteredObject(std::string interfaceName)
+{
+    using PropVariant = std::variant<
+        std::string, bool, uint8_t, uint16_t, uint32_t, uint64_t, int64_t,
+        double, std::vector<std::string>, std::tuple<bool, std::string>,
+        std::vector<std::tuple<std::string, bool, bool, std::string>>>;
+
+    std::map<std::string,
+             std::map<std::string,
+                      std::function<void(std::map<std::string, PropVariant>&,
+                                         const std::string&)>>>
+        propertyHandlers;
+
+    // MACAddress interface handlers
+    propertyHandlers["xyz.openbmc_project.Network.MACAddress"]["MACAddress"] =
+        [this](auto& propsMap, const auto&) {
+            propsMap["MACAddress"] = MacAddressIntf::macAddress();
+        };
+
+    // VLAN interface handlers
+    propertyHandlers["xyz.openbmc_project.Network.VLAN"]["Id"] =
+        [this](auto& propsMap, const auto&) { propsMap["Id"] = vlan->id(); };
+    propertyHandlers["xyz.openbmc_project.Network.VLAN"]["Priority"] =
+        [this](auto& propsMap, const auto&) {
+            propsMap["Priority"] = vlan->VlanIntf::priority();
+        };
+
+    // EthernetInterface handlers
+    auto& ethHandlers =
+        propertyHandlers["xyz.openbmc_project.Network.EthernetInterface"];
+    ethHandlers["Speed"] = [this](auto& propsMap, const auto&) {
+        propsMap["Speed"] = EthernetInterfaceIntf::speed();
+    };
+    ethHandlers["MTU"] = [this](auto& propsMap, const auto&) {
+        propsMap["MTU"] = EthernetInterfaceIntf::mtu();
+    };
+    ethHandlers["LinkUp"] = [this](auto& propsMap, const auto&) {
+        propsMap["LinkUp"] = EthernetInterfaceIntf::linkUp();
+    };
+    ethHandlers["NICEnabled"] = [this](auto& propsMap, const auto&) {
+        propsMap["NICEnabled"] = EthernetInterfaceIntf::nicEnabled();
+    };
+    ethHandlers["IPv6AcceptRA"] = [this](auto& propsMap, const auto&) {
+        propsMap["IPv6AcceptRA"] = ipv6AcceptRA();
+    };
+    ethHandlers["Nameservers"] =
+        [this, interfaceName](auto& propsMap, const auto&) {
+            auto it = manager.get().interfaces.find(interfaceName);
+            propsMap["Nameservers"] = (it != manager.get().interfaces.end())
+                                          ? it->second->nameservers()
+                                          : std::vector<std::string>{};
+        };
+    ethHandlers["StaticNameServers"] = [this](auto& propsMap, const auto&) {
+        propsMap["StaticNameServers"] =
+            EthernetInterfaceIntf::staticNameServers();
+    };
+    ethHandlers["DomainName"] = [this](auto& propsMap, const auto&) {
+        propsMap["DomainName"] = EthernetInterfaceIntf::domainName();
+    };
+    ethHandlers["DefaultGateway"] = [this](auto& propsMap, const auto&) {
+        propsMap["DefaultGateway"] = EthernetInterfaceIntf::defaultGateway();
+    };
+    ethHandlers["DefaultGateway6"] = [this](auto& propsMap, const auto&) {
+        propsMap["DefaultGateway6"] = EthernetInterfaceIntf::defaultGateway6();
+    };
+    ethHandlers["DHCPEnabled"] = [this](auto& propsMap, const auto&) {
+        using DHCPConf = EthernetInterfaceIntf::DHCPConf;
+        static const std::map<DHCPConf, std::string> dhcpMap = {
+            {DHCPConf::none,
+             "xyz.openbmc_project.Network.EthernetInterface.DHCPConf.none"},
+            {DHCPConf::v4,
+             "xyz.openbmc_project.Network.EthernetInterface.DHCPConf.v4"},
+            {DHCPConf::v6,
+             "xyz.openbmc_project.Network.EthernetInterface.DHCPConf.v6"},
+            {DHCPConf::both,
+             "xyz.openbmc_project.Network.EthernetInterface.DHCPConf.both"},
+            {DHCPConf::v4v6stateless,
+             "xyz.openbmc_project.Network.EthernetInterface.DHCPConf.v4v6stateless"},
+            {DHCPConf::v6stateless,
+             "xyz.openbmc_project.Network.EthernetInterface.DHCPConf.v6stateless"}};
+        propsMap["DHCPEnabled"] = dhcpMap.at(EthernetInterface::dhcpEnabled());
+    };
+    ethHandlers["AutoNeg"] = [this](auto& propsMap, const auto&) {
+        propsMap["AutoNeg"] = EthernetInterfaceIntf::autoNeg();
+    };
+    ethHandlers["NCSI"] = [this](auto& propsMap, const auto&) {
+        propsMap["NCSI"] = EthernetInterfaceIntf::ncsi();
+    };
+    ethHandlers["Duplex"] = [this](auto& propsMap, const auto&) {
+        propsMap["Duplex"] =
+            (EthernetInterfaceIntf::duplex() == EthernetInterface::Duplex::full)
+                ? "xyz.openbmc_project.Network.EthernetInterface.Duplex.Full"
+                : "xyz.openbmc_project.Network.EthernetInterface.Duplex.Half";
+    };
+    ethHandlers["IPv4Enable"] = [this](auto& propsMap, const auto&) {
+        propsMap["IPv4Enable"] = EthernetInterfaceIntf::ipv4Enable();
+    };
+    ethHandlers["IPv6Enable"] = [this](auto& propsMap, const auto&) {
+        propsMap["IPv6Enable"] = EthernetInterfaceIntf::ipv6Enable();
+    };
+    // DHCPConfiguration handlers
+    auto& dhcpHandlers =
+        propertyHandlers["xyz.openbmc_project.Network.DHCPConfiguration"];
+    auto dhcpGetter = [this, interfaceName](auto& propsMap, const auto& objPath,
+                                            const auto& prop) {
+        std::string dhcp4Path =
+            "/xyz/openbmc_project/network/" + interfaceName + "/dhcp4";
+        std::string dhcp6Path =
+            "/xyz/openbmc_project/network/" + interfaceName + "/dhcp6";
+        auto& conf =
+            (objPath == dhcp6Path) ? dhcp6Conf.value() : dhcp4Conf.value();
+        propsMap[prop] = (prop == "DNSEnabled")      ? conf.dnsEnabled()
+                         : (prop == "DomainEnabled") ? conf.domainEnabled()
+                         : (prop == "NTPEnabled")    ? conf.ntpEnabled()
+                                                  : conf.sendHostNameEnabled();
+    };
+    dhcpHandlers["DNSEnabled"] =
+        [dhcpGetter](auto& propsMap, const auto& objPath) {
+            dhcpGetter(propsMap, objPath, "DNSEnabled");
+        };
+    dhcpHandlers["DomainEnabled"] =
+        [dhcpGetter](auto& propsMap, const auto& objPath) {
+            dhcpGetter(propsMap, objPath, "DomainEnabled");
+        };
+    dhcpHandlers["NTPEnabled"] =
+        [dhcpGetter](auto& propsMap, const auto& objPath) {
+            dhcpGetter(propsMap, objPath, "NTPEnabled");
+        };
+    dhcpHandlers["SendHostNameEnabled"] =
+        [dhcpGetter](auto& propsMap, const auto& objPath) {
+            dhcpGetter(propsMap, objPath, "SendHostNameEnabled");
+        };
+
+    // SystemConfiguration handlers
+    propertyHandlers["xyz.openbmc_project.Network.SystemConfiguration"]
+                    ["HostName"] = [this](auto& propsMap, const auto&) {
+                        propsMap["HostName"] =
+                            manager.get().getSystemConf().hostName();
+                    };
+    propertyHandlers["xyz.openbmc_project.Network.SystemConfiguration"]
+                    ["InterfaceCount"] = [this](auto& propsMap, const auto&) {
+                        propsMap["InterfaceCount"] =
+                            manager.get().getSystemConf().interfaceCount();
+                    };
+
+    // IP interface handlers
+    auto& ipHandlers = propertyHandlers["xyz.openbmc_project.Network.IP"];
+    auto ipGetter =
+        [this](auto& propsMap, const auto& objPath, const auto& prop) {
+            for (auto& addr : addrs)
+            {
+                (addr.second->getObjPath() != objPath) ? void()
+                                                       : [&]() {
+                                                             (prop == "Address") ? [&]() { propsMap[prop] = addr.second->address(); }() :
+                                        (prop == "Idx" && addr.second->type() == IP::Protocol::IPv6) ? [&]() { propsMap[prop] = addr.second->IP::idx(); }() :
+                (prop == "Type") ? [&]() { propsMap[prop] = (addr.second->type() == IP::Protocol::IPv4) ?                                       "xyz.openbmc_project.Network.IP.Protocol.IPv4" : "xyz.openbmc_project.Network.IP.Protocol.IPv6"; }() :
+                (prop == "PrefixLength") ? [&]() { propsMap[prop] = addr.second->prefixLength(); }() :
+                (prop == "Origin") ? [&]() {
+                    static const std::map<IP::AddressOrigin, std::string> originMap = {
+                        {IP::AddressOrigin::Static, "xyz.openbmc_project.Network.IP.AddressOrigin.Static"},
+                        {IP::AddressOrigin::DHCP, "xyz.openbmc_project.Network.IP.AddressOrigin.DHCP"},
+                        {IP::AddressOrigin::LinkLocal, "xyz.openbmc_project.Network.IP.AddressOrigin.LinkLocal"},
+                        {IP::AddressOrigin::SLAAC, "xyz.openbmc_project.Network.IP.AddressOrigin.SLAAC"}
+                    };
+                    propsMap[prop] = originMap.at(addr.second->origin());
+                }() : void();
+                                                         }();
+            }
+        };
+    ipHandlers["Address"] = [ipGetter](auto& propsMap, const auto& objPath) {
+        ipGetter(propsMap, objPath, "Address");
+    };
+    ipHandlers["Idx"] = [ipGetter](auto& propsMap, const auto& objPath) {
+        ipGetter(propsMap, objPath, "Idx");
+    };
+    ipHandlers["Type"] = [ipGetter](auto& propsMap, const auto& objPath) {
+        ipGetter(propsMap, objPath, "Type");
+    };
+    ipHandlers["PrefixLength"] =
+        [ipGetter](auto& propsMap, const auto& objPath) {
+            ipGetter(propsMap, objPath, "PrefixLength");
+        };
+    ipHandlers["Origin"] = [ipGetter](auto& propsMap, const auto& objPath) {
+        ipGetter(propsMap, objPath, "Origin");
+    };
+
+#if ENABLE_BOND_SUPPORT
+    propertyHandlers["xyz.openbmc_project.Network.Bond"]["ActiveSlave"] =
+        [this](auto& propsMap, const auto&) {
+            propsMap["ActiveSlave"] =
+                bonding.has_value() ? bonding->activeSlave() : std::string("");
+        };
+    propertyHandlers["xyz.openbmc_project.Network.Bond"]["MIIMonitor"] =
+        [this](auto& propsMap, const auto&) {
+            propsMap["MIIMonitor"] =
+                bonding.has_value() ? bonding->miiMonitor() : uint8_t(0);
+        };
+#endif
+
+#if AMI_NCSI_SUPPORT
+    auto& ncsiHandlers =
+        propertyHandlers["xyz.openbmc_project.Network.NCSIConfiguration"];
+    ncsiHandlers["Channel"] = [this](auto& propsMap, const auto&) {
+        propsMap["Channel"] = ncsiChannel;
+    };
+    ncsiHandlers["Package"] = [this](auto& propsMap, const auto&) {
+        propsMap["Package"] = ncsiPackage;
+    };
+    ncsiHandlers["Mode"] = [this](auto& propsMap, const auto&) {
+        propsMap["Mode"] = ncsiMode;
+    };
+#endif
+
+    // DDNS handlers
+    auto& ddnsHandlers = propertyHandlers["xyz.openbmc_project.Network.DDNS"];
+    ddnsHandlers["HostConf"] = [this](auto& propsMap, const auto&) {
+        propsMap["HostConf"] = std::tuple<bool, std::string>(
+            manager.get().getDNSConf().hostConf());
+    };
+    ddnsHandlers["InterfacesConf"] = [this](auto& propsMap, const auto&) {
+        using MethodEnum =
+            sdbusplus::xyz::openbmc_project::Network::server::DDNS::Method;
+        auto interfacesConfRaw = manager.get().getDNSConf().interfacesConf();
+        std::vector<std::tuple<std::string, bool, bool, std::string>>
+            interfacesConfValue;
+        for (const auto& item : interfacesConfRaw)
+        {
+            std::string methodStr =
+                (std::get<3>(item) == MethodEnum::Register)
+                    ? "xyz.openbmc_project.Network.DDNS.Method.Register"
+                    : "xyz.openbmc_project.Network.DDNS.Method.Deregister";
+            interfacesConfValue.emplace_back(std::get<0>(item),
+                                             std::get<1>(item),
+                                             std::get<2>(item), methodStr);
+        }
+        propsMap["InterfacesConf"] = interfacesConfValue;
+    };
+    ddnsHandlers["SendNsupdateEnabled"] = [this](auto& propsMap, const auto&) {
+        propsMap["SendNsupdateEnabled"] =
+            manager.get().getDNSConf().sendNsupdateEnabled();
+    };
+
+    ManagerObjectMap managerobjectmap;
+    std::string basePath = "/xyz/openbmc_project/network/" + interfaceName;
+
+    auto req = bus.get().new_method_call(
+        "xyz.openbmc_project.ObjectMapper",
+        "/xyz/openbmc_project/object_mapper",
+        "xyz.openbmc_project.ObjectMapper", "GetSubTreePaths");
+    req.append(basePath, (int32_t)2,
+               std::vector<std::string>{
+                   "xyz.openbmc_project.Network.IP",
+                   "xyz.openbmc_project.Network.DHCPConfiguration"});
+    auto rsp = req.call();
+    std::vector<std::string> paths;
+    rsp.read(paths);
+
+    std::vector<std::string> allPaths = {basePath};
+    for (const auto& path : paths)
+    {
+        allPaths.insert(allPaths.end(),
+                        (path.rfind(basePath, 0) == 0)
+                            ? std::initializer_list<std::string>{path}
+                            : std::initializer_list<std::string>{});
+    }
+#ifdef AMI_REP_MACRO
+    allPaths.insert(allPaths.end(), RepObjPath.begin(), RepObjPath.end());
+#endif
+    allPaths.insert(allPaths.end(), commonObjPath.begin(), commonObjPath.end());
+
+    std::vector<std::pair<std::string, std::string>> allProp = CommonProp;
+#ifdef AMI_REP_MACRO
+    allProp.insert(allProp.end(), RepProp.begin(), RepProp.end());
+#endif
+
+    for (const auto& objPath : allPaths)
+    {
+        try
+        {
+            auto mapperCall = bus.get().new_method_call(
+                "xyz.openbmc_project.ObjectMapper",
+                "/xyz/openbmc_project/object_mapper",
+                "xyz.openbmc_project.ObjectMapper", "GetObject");
+            mapperCall.append(objPath, allIfacePath);
+            auto mapperRspMsg = mapperCall.call();
+            std::map<std::string, std::vector<std::string>> mapperRsp;
+            mapperRspMsg.read(mapperRsp);
+
+            for (const auto& ifaceN : mapperRsp)
+            {
+                for (const auto& iface : ifaceN.second)
+                {
+                    std::map<std::string, PropVariant> propsMap;
+
+                    for (const auto& [intfName, propName] : allProp)
+                    {
+                        (iface != intfName) ? void() : [&]() {
+                            try
+                            {
+                                (propertyHandlers.count(iface) &&
+                                 propertyHandlers[iface].count(propName))
+                                    ? propertyHandlers[iface][propName](
+                                          propsMap, objPath)
+                                    : void();
+                            }
+                            catch (const std::exception& e)
+                            {
+				lg2::warning(
+                                    "Failed to get property {PROP} for interface {IFACE} on path {PATH}: {ERROR}",
+                                    "PROP", propName, "IFACE", iface, "PATH",
+                                    objPath, "ERROR", e);
+                            }
+                        }();
+                    }
+
+                    (!propsMap.empty()) ? [&]() {
+                        managerobjectmap[sdbusplus::message::object_path(
+                            objPath)][iface] = propsMap;
+                    }()
+                                        : void();
+                }
+            }
+        }
+        catch (const sdbusplus::exception::SdBusError& e)
+        {
+            continue;
+        }
+    }
+    return managerobjectmap;
+}
+
 #if ENABLE_BOND_SUPPORT
 ObjectPath EthernetInterface::createBond(std::string activeSlave,
                                          uint8_t miiMonitor)

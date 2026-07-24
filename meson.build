@@ -8,6 +8,10 @@ project(
     'cpp_std=c++20',
   ])
 
+if (get_option('ami-rep').enabled())
+  add_project_arguments('-DAMI_REP_MACRO=1', language: 'cpp')
+endif
+
 default_busname = 'xyz.openbmc_project.Network'
 static_ntp_server = 'in.pool.ntp.org'
 

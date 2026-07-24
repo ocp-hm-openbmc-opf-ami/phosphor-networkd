@@ -28,3 +28,5 @@ option('enable-tsig-feature', type: 'boolean', description: 'Enable TSIG feature
 option('enable-avahi-support', type: 'boolean', description: 'Enable avahi support or not')
 option('ncsi-manual-detect', type: 'boolean', description: 'Enable NCSI Manual Detection Feature or not')
 option('enable-doh-support', type: 'boolean', description: 'Enable doh support or not')
+# AMI_REP_MACRO
+option('ami-rep', type: 'feature', value: 'enabled', description: 'Enable rep is support or not')

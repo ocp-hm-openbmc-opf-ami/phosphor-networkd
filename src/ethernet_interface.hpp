@@ -85,6 +85,75 @@ namespace config
 class Parser;
 }
 
+const std::vector<std::string> commonObjPath = {
+    "/xyz/openbmc_project/network/config"};
+
+const std::vector<std::string> RepObjPath = {
+    "/xyz/openbmc_project/network/dns"};
+
+const std::vector<std::string> allIfacePath = {
+    "xyz.openbmc_project.Network.MACAddress",
+    "xyz.openbmc_project.Network.VLAN",
+    "xyz.openbmc_project.Network.EthernetInterface",
+    "xyz.openbmc_project.Network.DHCPConfiguration",
+    "xyz.openbmc_project.Network.SystemConfiguration",
+    "xyz.openbmc_project.Network.IP",
+#if ENABLE_BOND_SUPPORT
+    "xyz.openbmc_project.Network.Bond",
+#endif
+
+#if AMI_NCSI_SUPPORT
+    "xyz.openbmc_project.Network.NCSIConfiguration",
+#endif
+
+#if NSUPDATE_SUPPORT
+    "xyz.openbmc_project.Network.DDNS"
+#endif
+};
+
+const std::vector<std::pair<std::string, std::string>> CommonProp = {
+    {"xyz.openbmc_project.Network.MACAddress", "MACAddress"},
+    {"xyz.openbmc_project.Network.VLAN", "Id"},
+    {"xyz.openbmc_project.Network.VLAN", "Priority"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "Speed"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "MTU"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "LinkUp"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "NICEnabled"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "IPv6AcceptRA"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "Nameservers"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "StaticNameServers"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "DomainName"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "DefaultGateway"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "DefaultGateway6"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "DHCPEnabled"},
+    {"xyz.openbmc_project.Network.DHCPConfiguration", "DNSEnabled"},
+    {"xyz.openbmc_project.Network.DHCPConfiguration", "DomainEnabled"},
+    {"xyz.openbmc_project.Network.DHCPConfiguration", "NTPEnabled"},
+    {"xyz.openbmc_project.Network.SystemConfiguration", "HostName"},
+    {"xyz.openbmc_project.Network.SystemConfiguration", "InterfaceCount"},
+    {"xyz.openbmc_project.Network.IP", "Address"},
+    {"xyz.openbmc_project.Network.IP", "Type"},
+    {"xyz.openbmc_project.Network.IP", "Origin"},
+    {"xyz.openbmc_project.Network.IP", "Idx"},
+    {"xyz.openbmc_project.Network.IP", "PrefixLength"}};
+
+const std::vector<std::pair<std::string, std::string>> RepProp = {
+    {"xyz.openbmc_project.Network.Bond", "ActiveSlave"},
+    {"xyz.openbmc_project.Network.Bond", "MIIMonitor"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "AutoNeg"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "NCSI"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "Duplex"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "IPv4Enable"},
+    {"xyz.openbmc_project.Network.EthernetInterface", "IPv6Enable"},
+    {"xyz.openbmc_project.Network.NCSIConfiguration", "Channel"},
+    {"xyz.openbmc_project.Network.NCSIConfiguration", "Package"},
+    {"xyz.openbmc_project.Network.NCSIConfiguration", "Mode"},
+    {"xyz.openbmc_project.Network.DDNS", "HostConf"},
+    {"xyz.openbmc_project.Network.DDNS", "InterfacesConf"},
+    {"xyz.openbmc_project.Network.DDNS", "SendNsupdateEnabled"},
+    {"xyz.openbmc_project.Network.DHCPConfiguration", "SendHostNameEnabled"}};
+
+
 #define MAX_SUPPORTED_DHCPv6_TIMING_PARAMS 12
 
 namespace DHCPv6TimingParamDefault
@@ -319,6 +388,21 @@ class EthernetInterface : public Ifaces
      *  @param[in] id- VLAN identifier.
      */
     ObjectPath createVLAN(uint16_t id);
+
+    using ManagerObjectMap = std::map<
+        sdbusplus::message::object_path,
+        std::map<
+            std::string,
+            std::map<std::string,
+                     std::variant<
+                         std::string, bool, uint8_t, uint16_t, uint32_t,
+                         uint64_t, int64_t, double, std::vector<std::string>,
+                         std::tuple<bool, std::string>,
+                         std::vector<std::tuple<std::string, bool, bool,
+                                                std::string>>>>>>;
+
+    ManagerObjectMap getFilteredObject(std::string interfaceName);
+
 #if ENABLE_BOND_SUPPORT
     /** @brief create bond interface.
      *  @param[in] activeSlave- active slave.
@@ -570,6 +654,16 @@ class EthernetInterface : public Ifaces
     void monitorVlanInterface();
 
     void reregisterSignals();
+
+    std::string activeSlave;
+
+    uint64_t miiMonitor;
+
+    std::string ncsiMode;
+
+    uint64_t ncsiPackage;
+
+    uint64_t ncsiChannel;
 
     EthernetInterface(stdplus::PinnedRef<sdbusplus::bus_t> bus,
                       stdplus::PinnedRef<Manager> manager,

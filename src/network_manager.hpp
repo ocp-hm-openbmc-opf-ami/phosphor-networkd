@@ -9,6 +9,7 @@
 #include "xyz/openbmc_project/Network/Bond/Create/server.hpp"
 #endif
 #include "host_interface.hpp"
+#include "xyz/openbmc_project/Network/GetObjects/server.hpp"
 #include "xyz/openbmc_project/Network/VLAN/Create/server.hpp"
 
 #include <function2/function2.hpp>
@@ -40,12 +41,26 @@ namespace fs = std::filesystem;
 using ManagerIface = sdbusplus::server::object_t<
     sdbusplus::xyz::openbmc_project::Network::VLAN::server::Create,
     sdbusplus::xyz::openbmc_project::Common::server::FactoryReset,
-    sdbusplus::xyz::openbmc_project::Network::Bond::server::Create>;
+    sdbusplus::xyz::openbmc_project::Network::Bond::server::Create,
+    sdbusplus::server::xyz::openbmc_project::network::GetObjects>; 
 #else
 using ManagerIface = sdbusplus::server::object_t<
     sdbusplus::xyz::openbmc_project::Network::VLAN::server::Create,
-    sdbusplus::xyz::openbmc_project::Common::server::FactoryReset>;
+    sdbusplus::xyz::openbmc_project::Common::server::FactoryReset,
+    sdbusplus::server::xyz::openbmc_project::network::GetObjects>;
 #endif
+
+using ManagerObjectMap = std::map<
+    sdbusplus::message::object_path,
+    std::map<std::string,
+             std::map<std::string,
+                      std::variant<
+                          std::string, bool, uint8_t, uint16_t, uint32_t,
+                          uint64_t, int64_t, double, std::vector<std::string>,
+                          std::tuple<bool, std::string>,
+                          std::vector<std::tuple<std::string, bool, bool,
+                                                 std::string>>>>>>;
+extern std::map<std::string, std::shared_ptr<EthernetInterface>> interfaceMap;
 
 void writeARPControlDefault(const std::string& filename);
 
@@ -70,6 +85,8 @@ class Manager : public ManagerIface
             const std::filesystem::path& confDir);
 
     ObjectPath vlan(std::string interfaceName, uint32_t id) override;
+
+    ManagerObjectMap getObjects(std::string interfaceName) override;
 
 #if ENABLE_BOND_SUPPORT
     ObjectPath bond(std::string activeSlave, uint8_t miiMonitor) override;
