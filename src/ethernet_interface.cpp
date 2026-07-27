@@ -1010,7 +1010,7 @@ void EthernetInterface::delIpIdx(std::string address, IP::Protocol protocolType)
 {
     if (protocolType == IP::Protocol::IPv4)
     {
-        for (size_t i = 0; i < ipv4IndexUsedList.size(); i++)
+        for (size_t i = 0; i < IPV4_MAX_NUM; i++)
         {
             if (ipv4IndexUsedList.at(i).value_or("0.0.0.0") == address)
             {
@@ -1021,7 +1021,7 @@ void EthernetInterface::delIpIdx(std::string address, IP::Protocol protocolType)
     } // if
     else if (protocolType == IP::Protocol::IPv6)
     {
-        for (size_t i = 0; i < ipv6IndexUsedList.size(); i++)
+        for (size_t i = 0; i < IPV6_MAX_NUM; i++)
         {
             if (ipv6IndexUsedList.at(i).value_or("::") == address)
             {
@@ -1170,11 +1170,9 @@ bool EthernetInterface::dhcp4(bool value)
                     EthernetInterfaceIntf::staticNameServers(currentDNS);
                 }
             }
-	    ipv4IndexUsedList.clear();
-            ipv4IndexUsedList.assign(IPV4_MAX_NUM + 1, std::nullopt);
-            for (auto& [subnet, addr] : addrs)
-            {
-                if (addr->type() != IP::Protocol::IPv4)
+
+            manager.get().addReloadPostHook([&]() {
+                for (auto& addr : addrs)
                 {
 		    continue;
                 }
@@ -1221,6 +1219,10 @@ bool EthernetInterface::dhcp6(bool value)
             ipv6IndexUsedList.assign(IPV6_MAX_NUM + 1, std::nullopt);
             EthernetInterfaceIntf::ipv6AcceptRA(true);
         } // if
+        else
+        {
+            EthernetInterfaceIntf::ipv6AcceptRA(false);
+        }
 
         manager.get().addReloadPostHook([&]() {
             auto size = addrs.size();
@@ -2018,7 +2020,9 @@ ObjectPath EthernetInterface::createBond(std::string activeSlave,
                 "Bond cannot be enabled as VLAN is enabled"));
         }
 
-        if (!intf->EthernetInterfaceIntf::nicEnabled())
+
+        if (intf->interfaceName() == activeSlave &&
+            !intf->EthernetInterfaceIntf::nicEnabled())
         {
             log<level::ERR>(
                 fmt::format(
@@ -3740,6 +3744,15 @@ int16_t EthernetInterface::setPHYConfiguration(bool autoNeg, Duplex duplex,
             "Not allow changing PHY configuration directly in VLAN interface.\n");
         return -1;
     }
+
+#if AMI_NCSI_SUPPORT
+    if (this->ncsiConfig.has_value())
+    {
+        log<level::ERR>(
+            "Not allow changing PHY configuration directly in NCSI interface.\n");
+        return -1;
+    }
+#endif
 
     if (!autoNeg && speed != 10 && speed != 100)
     {

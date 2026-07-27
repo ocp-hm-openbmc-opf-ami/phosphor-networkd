@@ -153,12 +153,13 @@ void IPAddress::deleteAddrInterface(std::unique_ptr<IPAddress>* keepAlive)
     {
         if (it->second.get() == this)
         {
+            parent.get().delIpIdx(this->address(), this->type());
             ptr = std::move(it->second);
             addrs.erase(it);
-            parent.get().delIpIdx(addr, proto);
             break;
         }
     }
+
     if (keepAlive != nullptr)
     {
         *keepAlive = std::move(ptr);
