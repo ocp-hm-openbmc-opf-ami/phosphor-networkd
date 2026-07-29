@@ -1174,19 +1174,13 @@ bool EthernetInterface::dhcp4(bool value)
             manager.get().addReloadPostHook([&]() {
                 for (auto& addr : addrs)
                 {
-		    continue;
+                    if (addr.second->type() == IP::Protocol::IPv4)
+                    {
+                        addr.second->deleteAddrInterface();
+                        break;
+                    }
                 }
-
-		if (addr->origin() == IP::AddressOrigin::DHCP)
-                {
-                    addr->IPIfaces::origin(IP::AddressOrigin::Static);
-                }
-
-                if (addr->origin() == IP::AddressOrigin::Static)
-                {
-                    updateIpIndex(subnet, true);
-                }
-            }
+            });		
         }
         EthernetInterfaceIntf::dhcp4(value);
         writeConfigurationFile();
