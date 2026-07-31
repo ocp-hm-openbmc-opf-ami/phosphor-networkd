@@ -1883,6 +1883,7 @@ ManagerObjectMap EthernetInterface::getFilteredObject(std::string interfaceName)
     };
 #endif
 
+#if NSUPDATE_SUPPORT
     // DDNS handlers
     auto& ddnsHandlers = propertyHandlers["xyz.openbmc_project.Network.DDNS"];
     ddnsHandlers["HostConf"] = [this](auto& propsMap, const auto&) {
@@ -1911,6 +1912,7 @@ ManagerObjectMap EthernetInterface::getFilteredObject(std::string interfaceName)
         propsMap["SendNsupdateEnabled"] =
             manager.get().getDNSConf().sendNsupdateEnabled();
     };
+#endif
 
     ManagerObjectMap managerobjectmap;
     std::string basePath = "/xyz/openbmc_project/network/" + interfaceName;
