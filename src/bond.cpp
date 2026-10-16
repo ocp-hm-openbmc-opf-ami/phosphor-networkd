@@ -98,8 +98,28 @@ void Bond::delete_()
     std::filesystem::remove(
         config::pathForIntfInfo(eth.manager.get().getIfaceConfDir(), intf), ec);
 
+    if (std::filesystem::is_directory("/etc/dns.d/", ec))
+    {
+        for (const auto& entry :
+            std::filesystem::directory_iterator("/etc/dns.d/", ec))
+        {
+            if (ec)
+            {
+                break;
+            }
+            if (entry.is_regular_file())
+            {
+                std::string filename = entry.path().filename().string();
+                if (filename.find(intf) != std::string::npos)
+                {
+                    std::filesystem::remove(entry.path(), ec);
+                }
+            }
+        }
+    }
+
     execute("/bin/systemctl", "systemctl", "stop",
-            "phosphor-ipmi-net@bond0.service");
+            ("phosphor-ipmi-net@" + intf + ".service").c_str());
     if (ifidx > 0)
     {
         eth.manager.get().interfacesByIdx.erase(ifidx);

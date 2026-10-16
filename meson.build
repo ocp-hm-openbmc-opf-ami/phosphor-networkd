@@ -43,6 +43,7 @@ if (get_option('disable-ping-support'))
 endif
 
 conf_data.set10('ENABLE_BOND_SUPPORT', get_option('enable-bond-feature'))
+conf_data.set_quoted('DEFAULT_BOND_ACTIVE_SLAVE', get_option('default-bond-active-slave'))
 conf_data.set10('PHY_CONFIGURATION_SUPPORT', get_option('enable-phy-configuration'))
 conf_data.set10('NSUPDATE_SUPPORT', get_option('enable-nsupdate-feature'))
 conf_data.set10('TSIG_SUPPORT', get_option('enable-tsig-feature'))
@@ -170,6 +171,18 @@ configure_file(
   install: true,
   install_dir: dependency('systemd').get_variable(
     pkgconfig: 'systemdsystemunitdir'))
+
+if (get_option('enable-bond-feature') and get_option('default-bond-active-slave') != '' )
+  configure_file(
+    input: 'xyz.openbmc_project.DefaultBond.service.in',
+    output: 'xyz.openbmc_project.DefaultBond.service',
+    configuration: {
+      'DEFAULT_BOND_ACTIVE_SLAVE': get_option('default-bond-active-slave'),
+    },
+    install: true,
+    install_dir: dependency('systemd').get_variable(
+      pkgconfig: 'systemdsystemunitdir'))
+endif
 
 if not get_option('tests').disabled()
   subdir('test')
