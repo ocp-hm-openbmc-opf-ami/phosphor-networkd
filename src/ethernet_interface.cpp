@@ -522,27 +522,6 @@ void EthernetInterface::addAddr(const AddressInfo& info)
         addrs.emplace(info.ifaddr, std::make_unique<IPAddress>(
                                        bus, std::string_view(objPath), *this,
                                        info.ifaddr, origin, idx));
-
-#if NSUPDATE_SUPPORT
-        if (isDhcpManagedGlobal && manager.get().initCompleted)
-        {
-            bool canSendHost = false;
-            if (isIPv6Addr && dhcp6Conf.has_value())
-            {
-                canSendHost = dhcp6Conf->sendHostNameEnabled();
-            }
-            else if (!isIPv6Addr && dhcp4Conf.has_value())
-            {
-                canSendHost = dhcp4Conf->sendHostNameEnabled();
-            }
-
-            if (canSendHost)
-            {
-                manager.get().getDNSConf().addInterfaceConf(interfaceName());
-                manager.get().getDNSConf().toRegister();
-            }
-        }
-#endif
     }
     else
     {

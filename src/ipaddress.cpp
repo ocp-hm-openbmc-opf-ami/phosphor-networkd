@@ -87,6 +87,14 @@ IPAddress::IPAddress(sdbusplus::bus_t& bus,
         }
     }
 #endif
+
+#if NSUPDATE_SUPPORT
+    if (IP::origin() != IP::AddressOrigin::LinkLocal &&
+        parent.get().manager.get().initCompleted)
+    {
+        parent.get().manager.get().getDNSConf().toRegister();
+    }
+#endif
 }
 
 IPAddress::~IPAddress()

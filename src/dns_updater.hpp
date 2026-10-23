@@ -60,6 +60,17 @@ using Iface = sdbusplus::server::object_t<ddnsIface, dohIface>;
 using IfacesRegisterStatus =
     std::vector<std::tuple<std::string, bool, bool, bool, ddnsIface::Method>>;
 
+struct NsupdateTask
+{
+    std::string key;
+    std::function<void()> task;
+
+    bool operator==(const NsupdateTask& other) const
+    {
+        return key == other.key;
+    }
+};
+
 enum class DNS_PROGESS
 {
     NO_PROGESS = 0,
@@ -192,6 +203,10 @@ class Configuration : Iface
     /** Set value of useMDNS */
     bool useMDNS(bool value) override;
 
+    ddnsIface::TransportProtocol nsupdateProtocol(ddnsIface::TransportProtocol value) override;
+
+    ddnsIface::TransportProtocol nsupdateProtocol() const override;
+
     std::tuple<bool, std::string> hostConf(
         std::tuple<bool, std::string> value) override;
 
@@ -212,7 +227,7 @@ class Configuration : Iface
 
     void sendHostEnabled(const std::string& iface);
 
-    std::queue<std::function<void()>> dnsWorkq;
+    std::queue<NsupdateTask> dnsWorkq;
     std::condition_variable dnsCondVar;
 
     std::vector<std::string> getDomainName(std::string interface);
