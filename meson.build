@@ -33,6 +33,7 @@ conf_data.set10('AMI_IP_ADVANCED_ROUTING_SUPPORT', get_option('enable-advanced-r
 conf_data.set10('NCSI_FLOW_CONTROL', get_option('ncsi-flow-control'))
 conf_data.set10('NCSI_KEEP_PHY_LINK_UP', get_option('ncsi-keep-phy-link-up'))
 conf_data.set10('AMI_NCSI_SUPPORT', get_option('enable-ncsi'))
+conf_data.set('NETWORK_DELAYED_RELOAD_TIMEOUT', get_option('network-delayed-reload-timeout'))
 conf_data.set_quoted('DEFAULT_NCSI_INTERFACE', get_option('default-ncsi-interface'))
 if (get_option('enable-system-firewall'))
   conf_data.set10('SYSTEM_FIREWALL_SUPPORT', get_option('enable-system-firewall'))

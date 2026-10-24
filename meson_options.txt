@@ -33,3 +33,4 @@ option('ncsi-manual-detect', type: 'boolean', description: 'Enable NCSI Manual D
 option('enable-doh-support', type: 'boolean', description: 'Enable doh support or not')
 # AMI_REP_MACRO
 option('ami-rep', type: 'feature', value: 'enabled', description: 'Enable rep is support or not')
+option('network-delayed-reload-timeout', type: 'integer', min: 1, value: 3, description: 'wait for network reload after command is received')
