@@ -98,7 +98,7 @@ constexpr auto GET = "Get";
 constexpr auto DNS_CONF_DIR = "/etc/dns.d";
 constexpr auto DNS_CONF = "/etc/dns.d/dns.conf";
 constexpr auto DNS_CONF_BAK = "/etc/dns.d/dns.conf.bak";
-constexpr auto NET_CONFIG_PATH = "/usr/lib/net_config.sh";
+constexpr auto NET_CONFIG_PATH = "/etc/interface/net_config.sh";
 constexpr auto NSUPDATE_PROTOCOL_PREFIX = "NSUPDATE_PROTOCOL=";
 constexpr auto TTL = "86400";
 constexpr auto DELAYED_SEC = 3;

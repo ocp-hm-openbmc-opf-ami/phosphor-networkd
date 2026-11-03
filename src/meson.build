@@ -64,7 +64,7 @@ configure_file(
   output: 'net_config.sh',
   configuration: conf_data,
   install: true,
-  install_dir: get_option('libdir')
+  install_dir: get_option('sysconfdir') / 'interface'
 )
 
 if (conf_data.get('ENABLE_BOND_SUPPORT') == true)
