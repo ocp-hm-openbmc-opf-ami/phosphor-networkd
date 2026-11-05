@@ -362,12 +362,12 @@ void Configuration::dnsWorkerFunc()
             std::unique_lock<std::mutex> lock(dnsMutex);
             dnsCondVar.wait(lock, [this]() { return !dnsWorkq.empty(); });
             std::swap(workq, dnsWorkq);
-        }  
+        }
         ddnsIface::setInProgress(true);
-        while (!workq.empty()) 
+        while (!workq.empty())
         {
             workq.front()();
-            workq.pop(); 
+            workq.pop();
         }
 
         ddnsIface::setInProgress(false);
@@ -1571,7 +1571,7 @@ int16_t Configuration::updateDNSInfo(bool bakupInfo)
                 *conf.map.getLastValueString("Doh", "Server3IP"),
                 *conf.map.getLastValueString("Doh", "ServerURL"));
         }
-#endif	
+#endif
         if (bakupInfo)
         {
             preUseMDNS = mDNS;
@@ -1617,7 +1617,7 @@ int16_t Configuration::updateDNSInfo(bool bakupInfo)
             dohIface::autoServerConf(tmpAutoServerName);
             dohIface::serverTraffic(tmpTraffic);
             dohIface::manualServerConf(tmpManualServer);
-#endif	    
+#endif
         }
     }
     return 0;

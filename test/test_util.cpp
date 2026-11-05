@@ -4,7 +4,6 @@
 
 #include <stdexcept>
 #include <string>
-#include <string_view>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -64,7 +63,7 @@ TEST(IgnoredInterfaces, Empty)
 TEST(IgnoredInterfaces, NotEmpty)
 {
     using ::testing::ContainerEq;
-    std::unordered_set<std::string_view> expected = {"eth0"};
+    std::unordered_set<std::string> expected = {"eth0"};
     auto ret = internal::parseInterfaces("eth0");
     EXPECT_THAT(ret, ContainerEq(expected));
 
@@ -74,5 +73,84 @@ TEST(IgnoredInterfaces, NotEmpty)
 }
 
 } // namespace mac_address
+
+namespace internal
+{
+
+TEST(IsValidNtpServer, ValidIPv4)
+{
+    EXPECT_TRUE(isValidNtpServer("192.168.1.1"));
+    EXPECT_TRUE(isValidNtpServer("10.0.0.1"));
+    EXPECT_TRUE(isValidNtpServer("8.8.8.8"));
+}
+
+TEST(IsValidNtpServer, ValidIPv6)
+{
+    EXPECT_TRUE(isValidNtpServer("2001:db8::1"));
+    EXPECT_TRUE(isValidNtpServer("fe80::1"));
+    EXPECT_TRUE(isValidNtpServer("::1"));
+}
+
+TEST(IsValidNtpServer, ValidHostname)
+{
+    EXPECT_TRUE(isValidNtpServer("pool.ntp.org"));
+    EXPECT_TRUE(isValidNtpServer("time.google.com"));
+    EXPECT_TRUE(isValidNtpServer("ntp1.example.com"));
+}
+
+TEST(IsValidNtpServer, Invalid)
+{
+    EXPECT_FALSE(isValidNtpServer(""));
+    EXPECT_FALSE(isValidNtpServer("not a valid server!"));
+    EXPECT_FALSE(isValidNtpServer("192.168.1.256"));
+    EXPECT_FALSE(isValidNtpServer("-invalid.host"));
+}
+
+TEST(IsHostnameValid, LabelsAndBoundaries)
+{
+    EXPECT_TRUE(isHostnameValid("Pool-1.ntp.org"));
+    EXPECT_TRUE(isHostnameValid("pool.ntp.org."));
+    EXPECT_TRUE(isHostnameValid(std::string(63, 'a') + ".example"));
+    EXPECT_FALSE(isHostnameValid(std::string(64, 'a') + ".example"));
+    EXPECT_FALSE(isHostnameValid(""));
+    EXPECT_FALSE(isHostnameValid("."));
+    EXPECT_FALSE(isHostnameValid("a..example"));
+    EXPECT_FALSE(isHostnameValid("-a.example"));
+    EXPECT_FALSE(isHostnameValid("a-.example"));
+    EXPECT_FALSE(isHostnameValid("a_b.example"));
+    EXPECT_FALSE(isHostnameValid("example.123"));
+    EXPECT_FALSE(isHostnameValid("192.168.1.256"));
+    EXPECT_FALSE(isHostnameValid(std::string("a\0b.example", 11)));
+    const auto longest = std::string(63, 'a') + "." + std::string(63, 'b') +
+                         "." + std::string(63, 'c') + "." + std::string(61, 'd');
+    EXPECT_TRUE(isHostnameValid(longest));
+    EXPECT_FALSE(isHostnameValid(longest + "d"));
+}
+
+} // namespace internal
+
+TEST(IsIPv6LinkLocal, LinkLocalAddresses)
+{
+    EXPECT_TRUE(isIPv6LinkLocal(stdplus::fromStr<stdplus::In6Addr>("fe80::1")));
+    EXPECT_TRUE(isIPv6LinkLocal(stdplus::fromStr<stdplus::In6Addr>("fe80::")));
+    EXPECT_TRUE(isIPv6LinkLocal(
+        stdplus::fromStr<stdplus::In6Addr>("fe80::aabb:ccdd:eeff")));
+    EXPECT_TRUE(isIPv6LinkLocal(stdplus::fromStr<stdplus::In6Addr>("febf::1")));
+}
+
+TEST(IsIPv6LinkLocal, NonLinkLocalAddresses)
+{
+    EXPECT_FALSE(
+        isIPv6LinkLocal(stdplus::fromStr<stdplus::In6Addr>("2001:db8::1")));
+    EXPECT_FALSE(
+        isIPv6LinkLocal(stdplus::fromStr<stdplus::In6Addr>("fd00::1")));
+    EXPECT_FALSE(isIPv6LinkLocal(stdplus::fromStr<stdplus::In6Addr>("::1")));
+    EXPECT_FALSE(isIPv6LinkLocal(stdplus::fromStr<stdplus::In6Addr>("::")));
+    EXPECT_FALSE(
+        isIPv6LinkLocal(stdplus::fromStr<stdplus::In6Addr>("ff02::1")));
+    EXPECT_FALSE(
+        isIPv6LinkLocal(stdplus::fromStr<stdplus::In6Addr>("fec0::1")));
+}
+
 } // namespace network
 } // namespace phosphor

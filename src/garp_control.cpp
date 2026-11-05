@@ -115,14 +115,14 @@ std::string getMACaddress(const std::string& interfaceName)
     ethernetSocket eifSocket(PF_INET, SOCK_DGRAM, IPPROTO_IP);
 
     if (eifSocket.sock < 0)
-        return nullptr;
+        return {};
 
     ifreq ifr{0};
     std::strncpy(ifr.ifr_name, interfaceName.c_str(), IFNAMSIZ - 1);
     if (ioctl(eifSocket.sock, SIOCGIFHWADDR, &ifr) != 0)
     {
         cout << "ioctl failed for SIOCGIFHWADDR" << endl;
-        return nullptr;
+        return {};
     }
 
     static_assert(sizeof(ifr.ifr_hwaddr.sa_data) >= sizeof(ether_addr));

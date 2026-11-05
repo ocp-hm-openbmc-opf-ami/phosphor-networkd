@@ -2,6 +2,9 @@
 
 #include "config_parser.hpp"
 #include "garp_control.hpp"
+#if !NSUPDATE_SUPPORT
+#include "hostname_manager.hpp"
+#endif
 #include "ipaddress.hpp"
 #include "system_queries.hpp"
 #include "types.hpp"
@@ -24,6 +27,7 @@
 
 #include <filesystem>
 #include <format>
+#include <fstream>
 
 constexpr char ARPCONTROL_CONF_DIR[] = "/etc/arpcontrol";
 constexpr char INTERFACE_CONF_DIR[] = "/etc/interface";
@@ -54,6 +58,12 @@ static constexpr const char* userMgrInterface =
 static constexpr const char* propNameAllPrivileges = "AllPrivileges";
 
 std::unique_ptr<sdbusplus::bus::match_t> usrMgmtSignal(nullptr);
+
+constexpr auto systemdBusname = "org.freedesktop.systemd1";
+constexpr auto systemdObjPath = "/org/freedesktop/systemd1";
+constexpr auto systemdInterface = "org.freedesktop.systemd1.Manager";
+constexpr auto lldpFilePath = "/etc/lldpd.conf";
+constexpr auto lldpService = "lldpd.service";
 
 static constexpr const char enabledMatch[] =
     "type='signal',sender='org.freedesktop.network1',path_namespace='/org/"
@@ -154,9 +164,7 @@ Manager::Manager(stdplus::PinnedRef<sdbusplus::bus_t> bus,
 #endif
         self.get().reloadPostHooks.clear();
     });
-    std::vector<
-        std::tuple<int32_t, std::string, sdbusplus::message::object_path>>
-        links;
+    std::vector<std::tuple<int32_t, std::string, sdbusplus::message::object_path>> links;
     try
     {
         auto rsp = bus.get()
@@ -167,7 +175,7 @@ Manager::Manager(stdplus::PinnedRef<sdbusplus::bus_t> bus,
                        .call();
         rsp.read(links);
     }
-    catch (const sdbusplus::exception::SdBusError& e)
+    catch (const sdbusplus::exception_t& e)
     {
         // Any failures are systemd-network not being ready
     }
@@ -182,8 +190,8 @@ Manager::Manager(stdplus::PinnedRef<sdbusplus::bus_t> bus,
                                       "org.freedesktop.DBus.Properties", "Get");
         req.append("org.freedesktop.network1.Link", "AdministrativeState");
         auto rsp = req.call();
-        std::variant<std::string> val;
-        rsp.read(val);
+        auto val = rsp.unpack<std::variant<std::string>>();
+
         handleAdminState(std::get<std::string>(val), ifidx);
     }
 
@@ -205,6 +213,10 @@ Manager::Manager(stdplus::PinnedRef<sdbusplus::bus_t> bus,
     registerSignal(bus);
 
     initSupportedPrivilges();
+#if !NSUPDATE_SUPPORT && !defined(TEST_ENABLED)
+    hostnameManager = std::make_unique<HostnameManager>(bus, *this);
+    hostnameManager->initialize();
+#endif
 }
 
 std::string getUserService(sdbusplus::bus::bus& bus, const std::string& intf,
@@ -512,8 +524,10 @@ void Manager::removeAddress(const AddressInfo& info)
         {
             it->second->addrs.erase(info.ifaddr);
         }
-
-        it->second->addrs.erase(info.ifaddr);
+        if (auto it = intfInfo.find(info.ifidx); it != intfInfo.end())
+        {
+            it->second.addrs.erase(info.ifaddr);
+        }
     }
 }
 
@@ -1160,5 +1174,46 @@ ObjectPath Manager::bond(std::string activeSlave, uint8_t miiMonitor)
     return it->second->createBond(activeSlave, miiMonitor);
 }
 #endif
+
+void Manager::writeLLDPDConfigurationFile()
+{
+    std::ofstream lldpdConfig(lldpFilePath);
+
+    lldpdConfig << "configure system description BMC" << std::endl;
+    lldpdConfig << "configure system ip management pattern eth*" << std::endl;
+    for (const auto& intf : interfaces)
+    {
+        bool emitlldp = intf.second->emitLLDP();
+        if (emitlldp)
+        {
+            lldpdConfig << "configure ports " << intf.second->interfaceName()
+                        << " lldp status tx-only" << std::endl;
+        }
+        else
+        {
+            lldpdConfig << "configure ports " << intf.second->interfaceName()
+                        << " lldp status disabled" << std::endl;
+        }
+    }
+
+    lldpdConfig.close();
+}
+
+void Manager::reloadLLDPService()
+{
+    try
+    {
+        auto method = bus.get().new_method_call(
+            systemdBusname, systemdObjPath, systemdInterface, "RestartUnit");
+        method.append(lldpService, "replace");
+        bus.get().call_noreply(method);
+    }
+    catch (const sdbusplus::exception_t& ex)
+    {
+        lg2::error("Failed to restart service {SERVICE}: {ERR}", "SERVICE",
+                   lldpService, "ERR", ex);
+    }
+}
+
 } // namespace network
 } // namespace phosphor

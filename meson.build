@@ -2,10 +2,10 @@ project(
   'phosphor-networkd',
   'cpp',
   version: '0.1',
-  meson_version: '>=0.58.0',
+  meson_version: '>=1.1.1',
   default_options: [
     'warning_level=3',
-    'cpp_std=c++20',
+    'cpp_std=c++23',
   ])
 
 default_busname = 'xyz.openbmc_project.Network'
@@ -25,6 +25,13 @@ conf_data.set(
 conf_data.set('SYNC_MAC_FROM_INVENTORY', get_option('sync-mac'))
 conf_data.set10('PERSIST_MAC', get_option('persist-mac'))
 conf_data.set10('FORCE_SYNC_MAC_FROM_INVENTORY', get_option('force-sync-mac'))
+conf_data.set10('LINK_LOCAL_AUTOCONFIGURATION', get_option('default-link-local-autoconf') != 'false')
+conf_data.set('LINK_LOCAL_AUTOCONFIGURATION_STR', get_option('default-link-local-autoconf'))
+if get_option('default-ipv6-accept-ra')
+  conf_data.set('ENABLE_IPV6_ACCEPT_RA_STR', 'yes')
+else
+  conf_data.set('ENABLE_IPV6_ACCEPT_RA_STR', 'no')
+endif
 conf_data.set10('AMI_IP_ADVANCED_ROUTING_SUPPORT', get_option('enable-advanced-route'))
 conf_data.set10('NCSI_FLOW_CONTROL', get_option('ncsi-flow-control'))
 conf_data.set10('NCSI_KEEP_PHY_LINK_UP', get_option('ncsi-keep-phy-link-up'))
@@ -64,11 +71,11 @@ if sdbusplus_dep.type_name() == 'internal'
   sdbusplusplus_depfiles = subproject('sdbusplus').get_variable('sdbusplusplus_depfiles')
 endif
 
-generated_sources = []
-generated_others = []
-yaml_sources = []
+yaml_selected_subdirs = ['xyz']
+should_generate_cpp = true
+should_generate_markdown = false
+should_generate_registry = false
 subdir('gen')
-subdir('gen/xyz')
 networkd_dbus_includes = include_directories('gen')
 
 if tests_opt.enabled()
@@ -133,6 +140,8 @@ configure_file(
   configuration: {
     'LINK_LOCAL_AUTOCONFIGURATION': get_option('default-link-local-autoconf'),
     'ENABLE_IPV6_ACCEPT_RA': get_option('default-ipv6-accept-ra'),
+    'LINK_LOCAL_AUTOCONFIGURATION_STR': conf_data.get('LINK_LOCAL_AUTOCONFIGURATION_STR'),
+    'ENABLE_IPV6_ACCEPT_RA_STR': conf_data.get('ENABLE_IPV6_ACCEPT_RA_STR'),
   },
   install: true,
   install_dir: dependency('systemd').get_variable(
@@ -147,7 +156,7 @@ configure_file(
   },
   install: true,
   install_dir: dependency('systemd').get_variable(
-    'systemdsystemunitdir'))
+    'systemd_system_unit_dir'))
 
 configure_file(
   input: 'xyz.openbmc_project.Network.conf.in',
@@ -165,7 +174,7 @@ configure_file(
   },
   install: true,
   install_dir: dependency('systemd').get_variable(
-    pkgconfig: 'systemdsystemunitdir'))
+    'systemd_system_unit_dir'))
 
 if not get_option('tests').disabled()
   subdir('test')

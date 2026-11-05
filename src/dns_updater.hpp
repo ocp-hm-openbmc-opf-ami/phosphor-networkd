@@ -232,7 +232,7 @@ class Configuration : Iface
     using dohIface::manualServerConf;
     using dohIface::serverMode;
     using dohIface::serverTraffic;
-    
+
   protected:
     void writeConfigurationFile();
     int16_t updateDNSInfo(bool bakupInfo);

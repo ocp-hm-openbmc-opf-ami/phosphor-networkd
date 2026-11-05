@@ -111,12 +111,10 @@ std::string SystemConfiguration::hostName(std::string name)
 #if NSUPDATE_SUPPORT
         manager.get().getDNSConf().toRegister();
 #endif
-        lg2::error("Failed to set hostname {HOSTNAME}: {ERROR} ", "HOSTNAME",
+        lg2::error("Failed to set hostname {HOSTNAME}: {ERROR}", "HOSTNAME",
                    name, "ERROR", e);
-        auto dbusError = e.get_error();
-        if ((dbusError != nullptr) &&
-            (strcmp(dbusError->name,
-                    "org.freedesktop.DBus.Error.InvalidArgs") == 0))
+        if ((e.name() != nullptr) &&
+            (strcmp(e.name(), "org.freedesktop.DBus.Error.InvalidArgs") == 0))
         {
             elog<InvalidArgument>(Argument::ARGUMENT_NAME("Hostname"),
                                   Argument::ARGUMENT_VALUE(name.c_str()));

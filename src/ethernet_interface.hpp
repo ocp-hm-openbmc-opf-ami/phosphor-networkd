@@ -1,4 +1,7 @@
 #pragma once
+
+#include "config.h"
+
 #if ENABLE_BOND_SUPPORT
 #include "bond.hpp"
 #endif
@@ -8,11 +11,13 @@
 #include "ncsi_configuration.hpp"
 #include "neighbor.hpp"
 #include "router.hpp"
+#include "static_gateway.hpp"
 #include "types.hpp"
 #include "util.hpp"
 #include "xyz/openbmc_project/Channel/ChannelAccess/server.hpp"
 #include "xyz/openbmc_project/Network/IP/Create/server.hpp"
 #include "xyz/openbmc_project/Network/Neighbor/CreateStatic/server.hpp"
+#include "xyz/openbmc_project/Network/StaticGateway/Create/server.hpp"
 
 #include <nlohmann/json.hpp>
 #include <sdbusplus/bus.hpp>
@@ -22,6 +27,7 @@
 #include <stdplus/str/maps.hpp>
 #include <stdplus/zstring_view.hpp>
 #include <xyz/openbmc_project/Collection/DeleteAll/server.hpp>
+#include <xyz/openbmc_project/Common/error.hpp>
 #include <xyz/openbmc_project/Network/ARPControl/server.hpp>
 #if ENABLE_BOND_SUPPORT
 #include <xyz/openbmc_project/Network/Bond/server.hpp>
@@ -29,12 +35,24 @@
 #include <xyz/openbmc_project/Network/EthernetInterface/server.hpp>
 #include <xyz/openbmc_project/Network/MACAddress/server.hpp>
 #include <xyz/openbmc_project/Network/NCSIConfiguration/server.hpp>
+#include <xyz/openbmc_project/Network/StaticGateway/server.hpp>
 #include <xyz/openbmc_project/Network/VLAN/server.hpp>
 #include <xyz/openbmc_project/Object/Delete/server.hpp>
 
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <tuple>
+#include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace phosphor
@@ -47,6 +65,7 @@ using Ifaces = sdbusplus::server::object_t<
     sdbusplus::xyz::openbmc_project::Network::server::MACAddress,
     sdbusplus::xyz::openbmc_project::Network::IP::server::Create,
     sdbusplus::xyz::openbmc_project::Network::Neighbor::server::CreateStatic,
+    sdbusplus::xyz::openbmc_project::Network::StaticGateway::server::Create,
     sdbusplus::xyz::openbmc_project::Collection::server::DeleteAll,
     sdbusplus::xyz::openbmc_project::Channel::server::ChannelAccess>;
 
@@ -67,9 +86,40 @@ using MacAddressIntf =
     sdbusplus::xyz::openbmc_project::Network::server::MACAddress;
 using ChannelAccessIntf =
     sdbusplus::xyz::openbmc_project::Channel::server::ChannelAccess;
+using StaticGatewayIntf =
+    sdbusplus::xyz::openbmc_project::Network::server::StaticGateway;
 
 using ServerList = std::vector<std::string>;
 using ObjectPath = sdbusplus::message::object_path;
+
+class StaticGatewayNotAllowed final : public sdbusplus::internal_exception_t
+{
+  public:
+    explicit StaticGatewayNotAllowed(
+        const sdbusplus::xyz::openbmc_project::Common::Error::NotAllowed& error) :
+        cause(error)
+    {}
+
+    const char* name() const noexcept override
+    {
+        return cause.name();
+    }
+    const char* description() const noexcept override
+    {
+        return cause.description();
+    }
+    const char* what() const noexcept override
+    {
+        return cause.what();
+    }
+    int get_errno() const noexcept override
+    {
+        return cause.get_errno();
+    }
+
+  private:
+    sdbusplus::xyz::openbmc_project::Common::Error::NotAllowed cause;
+};
 
 using DbusVariant = std::variant<std::string, std::vector<std::string>>;
 
@@ -173,7 +223,7 @@ class EthernetInterface : public Ifaces
      *  @param[in] manager - parent object.
      *  @param[in] info - Interface information.
      *  @param[in] objRoot - Path to attach at.
-     *  @param[in] config - The parsed configuation file.
+     *  @param[in] config - The parsed configuration file.
      *  @param[in] vlan - The id of the vlan if configured
      *  @param[in] enabled - Determine if systemd-networkd is managing this link
      */
@@ -191,12 +241,17 @@ class EthernetInterface : public Ifaces
     /** @brief Persistent map of Neighbor dbus objects and their names */
     std::unordered_map<stdplus::InAnyAddr, std::unique_ptr<Neighbor>>
         staticNeighbors;
+
+    std::unordered_map<std::string, std::unique_ptr<StaticGateway>>
+        staticGateways;
 #if ENABLE_BOND_SUPPORT
     /** @brief Bonding dbus object */
     std::optional<Bond> bonding = std::nullopt;
+    void migrateStaticGateways(EthernetInterface& destination);
 #endif
     void addAddr(const AddressInfo& info);
     void addStaticNeigh(const NeighborInfo& info);
+    void addStaticGateway(const StaticGatewayInfo& info);
 
     /** @brief Updates the interface information based on new InterfaceInfo */
     void updateInfo(const InterfaceInfo& info, bool skipSignal = false);
@@ -255,6 +310,9 @@ class EthernetInterface : public Ifaces
      */
     ObjectPath neighbor(std::string ipAddress, std::string macAddress,
                         uint8_t prefixLength) override;
+
+    ObjectPath staticGateway(std::string gateway,
+                             IP::Protocol protocolType) override;
 
     /** Set value of DomainName */
     std::vector<std::string> domainName(
@@ -373,6 +431,8 @@ class EthernetInterface : public Ifaces
     /** @brief Function to reload network configurations.
      */
     void reloadConfigs();
+
+    bool emitLLDP(bool value) override;
 
     /** @brief set the Enable/Disable of ARP Response in sysctl config.
      *  @param[in] value - Enable/Disable
@@ -496,6 +556,7 @@ class EthernetInterface : public Ifaces
     using EthernetInterfaceIntf::dhcpv6DUID;
     using EthernetInterfaceIntf::dhcpv6TimingConfParam;
     using EthernetInterfaceIntf::domainName;
+    using EthernetInterfaceIntf::emitLLDP;
     using EthernetInterfaceIntf::ipv4Enable;
     using EthernetInterfaceIntf::ipv6Enable;
     using EthernetInterfaceIntf::ipv6EnableStaticRtr;
@@ -507,7 +568,7 @@ class EthernetInterface : public Ifaces
     using EthernetInterfaceIntf::staticNameServers;
 
   protected:
-    /** @brief get the NTP server list from the timsyncd dbus obj
+    /** @brief get the NTP server list from the timesyncd dbus obj
      *
      */
     virtual ServerList getNTPServerFromTimeSyncd();

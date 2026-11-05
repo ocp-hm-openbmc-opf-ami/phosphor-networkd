@@ -2,11 +2,13 @@
 
 #include "ethernet_interface.hpp"
 
+#include "config_parser.hpp"
 #include "network_manager.hpp"
 #include "system_queries.hpp"
 #include "util.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <linux/if_packet.h> /* struct sockaddr_ll (see man 7 packet) */
 #include <linux/rtnetlink.h>
 #include <net/if.h>
@@ -33,6 +35,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <variant>
 
 namespace phosphor
@@ -155,6 +158,11 @@ EthernetInterface::EthernetInterface(
     EthernetInterfaceIntf::dhcp6(dhcpVal.v6, true);
     EthernetInterfaceIntf::ipv6AcceptRA(getIPv6AcceptRA(config), true);
     EthernetInterfaceIntf::nicEnabled(enabled, true);
+    auto lldpVal = parseLLDPConf();
+    if (!lldpVal.empty())
+    {
+        EthernetInterfaceIntf::emitLLDP(lldpVal[interfaceName()], true);
+    }
 
     EthernetInterfaceIntf::ntpServers(
         config.map.getValueStrings("Network", "NTP"), true);
@@ -273,7 +281,7 @@ EthernetInterface::EthernetInterface(
     {
         if (!info.intf.parent_idx)
         {
-            std::runtime_error("Missing parent link");
+            throw std::runtime_error("Missing parent link");
         }
         vlan.emplace(bus, this->objPath.c_str(), info.intf, *this);
         if (ifIdx == 0)
@@ -281,8 +289,10 @@ EthernetInterface::EthernetInterface(
             startVlanMonitorThread();
         }
     }
-    dhcp4Conf.emplace(bus, this->objPath + "/dhcp4", *this, DHCPType::v4);
-    dhcp6Conf.emplace(bus, this->objPath + "/dhcp6", *this, DHCPType::v6);
+    dhcp4Conf.emplace(bus, sdbusplus::message::object_path(this->objPath + "/dhcp4"),
+                      *this, DHCPType::v4);
+    dhcp6Conf.emplace(bus, sdbusplus::message::object_path(this->objPath + "/dhcp6"),
+                      *this, DHCPType::v6);
 #if ENABLE_BOND_SUPPORT
     if (info.intf.bondInfo)
     {
@@ -310,6 +320,10 @@ EthernetInterface::EthernetInterface(
     for (const auto& [_, neigh] : info.staticNeighs)
     {
         addStaticNeigh(neigh);
+    }
+    for (const auto& [_, staticGateway] : info.staticGateways)
+    {
+        addStaticGateway(staticGateway);
     }
 
     signals = initSignals();
@@ -589,7 +603,7 @@ void EthernetInterface::addStaticNeigh(const NeighborInfo& info)
     {
         staticNeighbors.emplace(
             *info.addr,
-            std::make_unique<Neighbor>(bus, std::string_view(objPath), *this,
+            std::make_unique<Neighbor>(bus, sdbusplus::message::object_path(objPath), *this,
                                        *info.addr, *info.mac, prefixLength,
                                        Neighbor::State::Permanent));
     }
@@ -831,6 +845,49 @@ std::tuple<bool, ObjectPath> EthernetInterface::createStaticIP(
     }
 
     return std::make_tuple(true, it->second->getObjPath());
+}
+
+void EthernetInterface::addStaticGateway(const StaticGatewayInfo& info)
+{
+    if (!info.gateway)
+    {
+        lg2::error("Missing static gateway on {NET_INTF}", "NET_INTF",
+                   interfaceName());
+        return;
+    }
+    if (!info.protocol)
+    {
+        lg2::error("Missing protocol on {NET_INTF}", "NET_INTF",
+                   interfaceName());
+        return;
+    }
+    IP::Protocol protocolType;
+    if (*info.protocol == "IPv4")
+    {
+        protocolType = IP::Protocol::IPv4;
+    }
+    else if (*info.protocol == "IPv6")
+    {
+        protocolType = IP::Protocol::IPv6;
+    }
+    else
+    {
+        lg2::error("Unknown protocol {NET_PROTO} on {NET_INTF}", "NET_PROTO",
+                   *info.protocol, "NET_INTF", interfaceName());
+        return;
+    }
+    if (auto it = staticGateways.find(*info.gateway);
+        it != staticGateways.end())
+    {
+        it->second->StaticGatewayObj::gateway(*info.gateway);
+    }
+    else
+    {
+        staticGateways.emplace(
+            *info.gateway,
+            std::make_unique<StaticGateway>(bus, sdbusplus::message::object_path(objPath),
+                                            *this, *info.gateway, protocolType));
+    }
 }
 
 ObjectPath EthernetInterface::ip(IP::Protocol protType, std::string ipaddress,
@@ -1075,7 +1132,7 @@ ObjectPath EthernetInterface::neighbor(
 	const bool isV4Neighbor = std::holds_alternative<stdplus::In4Addr>(*addr);
         it = std::get<0>(staticNeighbors.emplace(
             *addr, std::make_unique<Neighbor>(
-                       bus, std::string_view(objPath), *this, *addr, *lladdr,
+                       bus, sdbusplus::message::object_path(objPath), *this, *addr, *lladdr,
                        prefixLength, Neighbor::State::Permanent)));
 #ifdef AMI_IP_ADVANCED_ROUTING_SUPPORT
         if (manager.get().initCompleted)
@@ -1112,6 +1169,103 @@ ObjectPath EthernetInterface::neighbor(
     manager.get().reloadConfigs();
 
     return it->second->getObjPath();
+}
+
+ObjectPath EthernetInterface::staticGateway(std::string gateway,
+                                            IP::Protocol protocolType)
+try
+{
+    if (protocolType == IP::Protocol::IPv4 && !ipv4Enable())
+    {
+        log<level::ERR>(
+            fmt::format(
+                "Not support in current state. IPv4 of {} is not enabled.\n",
+                interfaceName())
+                .c_str());
+        elog<NotAllowed>(NotAllowedArgument::REASON(
+            fmt::format(
+                "Not support in current state. IPv4 of {} is not enabled.\n",
+                interfaceName())
+                .c_str()));
+    }
+    if (protocolType == IP::Protocol::IPv6 && !ipv6Enable())
+    {
+        log<level::ERR>(
+            fmt::format(
+                "Not support in current state. IPv6 of {} is not enabled.\n",
+                interfaceName())
+                .c_str());
+        elog<NotAllowed>(NotAllowedArgument::REASON(
+            fmt::format(
+                "Not support in current state. IPv6 of {} is not enabled.\n",
+                interfaceName())
+                .c_str()));
+    }
+    for (const auto& ip : addrs)
+    {
+        if (ip.second->type() != protocolType)
+        {
+            continue;
+        }
+        if (gateway == ip.second->address())
+        {
+            lg2::error("Static gateway must not match local interface IP");
+            elog<InvalidArgument>(Argument::ARGUMENT_NAME("gateway"),
+                                  Argument::ARGUMENT_VALUE(gateway.c_str()));
+        }
+    }
+    std::optional<stdplus::InAnyAddr> addr;
+    std::string route;
+    try
+    {
+        switch (protocolType)
+        {
+            case IP::Protocol::IPv4:
+                addr.emplace(stdplus::fromStr<stdplus::In4Addr>(gateway));
+                break;
+            case IP::Protocol::IPv6:
+                addr.emplace(stdplus::fromStr<stdplus::In6Addr>(gateway));
+                break;
+            default:
+                throw std::logic_error("Exhausted protocols");
+        }
+        route = gateway;
+    }
+    catch (const std::exception& e)
+    {
+        lg2::error("Not a valid IP address {GATEWAY}: {ERROR}", "GATEWAY",
+                   gateway, "ERROR", e);
+        elog<InvalidArgument>(Argument::ARGUMENT_NAME("gateway"),
+                              Argument::ARGUMENT_VALUE(gateway.c_str()));
+    }
+#if ENABLE_BOND_SUPPORT
+    if (manager.get().interfaces.contains(bondIfcName) &&
+        interfaceName().find(bondIfcName) == std::string::npos &&
+        interfaceName() != "hostusb0")
+    {
+        elog<NotAllowed>(NotAllowedArgument::REASON(
+            "Static gateways must be configured on the bond interface."));
+    }
+#endif
+    auto it = staticGateways.find(route);
+    if (it == staticGateways.end())
+    {
+        it = std::get<0>(staticGateways.emplace(
+            route, std::make_unique<StaticGateway>(
+                       bus, sdbusplus::message::object_path(objPath), *this, gateway,
+                       protocolType)));
+    }
+    else
+    {
+        it->second->StaticGatewayObj::gateway(gateway);
+    }
+    writeConfigurationFile();
+    manager.get().reloadConfigs();
+    return it->second->getObjPath();
+}
+catch (const NotAllowed& error)
+{
+    throw StaticGatewayNotAllowed(error);
 }
 
 bool EthernetInterface::ipv6AcceptRA(bool value)
@@ -1554,11 +1708,10 @@ ServerList EthernetInterface::getNTPServerFromTimeSyncd()
     try
     {
         auto reply = bus.get().call(method);
-        std::variant<ServerList> response;
-        reply.read(response);
+        auto response = reply.unpack<std::variant<ServerList>>();
         servers = std::get<ServerList>(response);
     }
-    catch (const sdbusplus::exception::SdBusError& e)
+    catch (const sdbusplus::exception_t& e)
     {
         lg2::error("Failed to get NTP server information from "
                    "systemd-timesyncd: {ERROR}",
@@ -1582,6 +1735,10 @@ ServerList EthernetInterface::getNameServerFromResolvd() const
 {
     ServerList servers;
     auto OBJ_PATH = std::format("{}{}", RESOLVED_SERVICE_PATH, ifIdx);
+    if (ifIdx == 0)
+    {
+        return servers;
+    }
 
     /*
       The DNS property under org.freedesktop.resolve1.Link interface contains
@@ -1616,8 +1773,14 @@ ServerList EthernetInterface::getNameServerFromResolvd() const
         lg2::error(
             "Failed to get DNS information from systemd-resolved: {ERROR}",
             "ERROR", e);
+        return servers;
     }
     auto tupleVector = std::get_if<type>(&name);
+    if (tupleVector == nullptr)
+    {
+        lg2::error("Failed to parse DNS information from systemd-resolved");
+        return servers;
+    }
     for (auto i = tupleVector->begin(); i != tupleVector->end(); ++i)
     {
         int addressFamily = std::get<0>(*i);
@@ -1703,6 +1866,32 @@ ObjectPath EthernetInterface::createVLAN(uint16_t id)
     return ret;
 }
 #if ENABLE_BOND_SUPPORT
+void EthernetInterface::migrateStaticGateways(EthernetInterface& destination)
+{
+    if (&destination == this)
+    {
+        return;
+    }
+
+    std::vector<std::pair<std::string, IP::Protocol>> gateways;
+    gateways.reserve(staticGateways.size());
+    for (const auto& [_, gateway] : staticGateways)
+    {
+        gateways.emplace_back(gateway->gateway(), gateway->protocolType());
+    }
+
+    destination.staticGateways.clear();
+    for (const auto& [gateway, protocol] : gateways)
+    {
+        destination.staticGateways.emplace(
+            gateway, std::make_unique<StaticGateway>(
+                         destination.bus,
+                         sdbusplus::message::object_path(destination.objPath),
+                         destination, gateway, protocol));
+    }
+    staticGateways.clear();
+}
+
 ObjectPath EthernetInterface::createBond(std::string activeSlave,
                                          uint8_t miiMonitor)
 {
@@ -1809,6 +1998,12 @@ ObjectPath EthernetInterface::createBond(std::string activeSlave,
             manager.get().getConfDir(), info.intf.bondInfo->activeSlave)),
         nicEnabled());
 
+    if (auto slave = manager.get().interfaces.find(activeSlave);
+        slave != manager.get().interfaces.end())
+    {
+        slave->second->migrateStaticGateways(*bondIntf);
+    }
+
     ObjectPath ret = bondIntf->objPath;
 
     manager.get().interfaces.emplace(intfName, std::move(bondIntf));
@@ -1859,7 +2054,23 @@ ObjectPath EthernetInterface::createBond(std::string activeSlave,
 #endif
 ServerList EthernetInterface::staticNTPServers(ServerList value)
 {
-    value = EthernetInterfaceIntf::staticNTPServers(std::move(value));
+    std::vector<std::string> validatedServers;
+    validatedServers.reserve(value.size());
+    for (const auto& server : value)
+    {
+        if (!internal::isValidNtpServer(server))
+        {
+            lg2::error("Invalid NTP server {NET_NTP}", "NET_NTP", server);
+            elog<InvalidArgument>(Argument::ARGUMENT_NAME("StaticNTPServer"),
+                                  Argument::ARGUMENT_VALUE(server.c_str()));
+        }
+        if (std::find(validatedServers.begin(), validatedServers.end(),
+                      server) == validatedServers.end())
+        {
+            validatedServers.push_back(server);
+        }
+    }
+    value = EthernetInterfaceIntf::staticNTPServers(std::move(validatedServers));
 
     writeConfigurationFile();
     manager.get().reloadConfigs();
@@ -2459,6 +2670,22 @@ void EthernetInterface::writeConfigurationFile()
             dhcp6["SendNsupdate"].emplace_back(
                 tfStr(dhcp6Conf->sendHostNameEnabled()));
         }
+        {
+            auto& sroutes = config.map["Route"];
+            for (const auto& temp : staticGateways)
+            {
+                if ((temp.second->protocolType() == IP::Protocol::IPv4 &&
+                     !EthernetInterfaceIntf::ipv4Enable()) ||
+                    (temp.second->protocolType() == IP::Protocol::IPv6 &&
+                     !EthernetInterfaceIntf::ipv6Enable()))
+                {
+                    continue;
+                }
+                auto& staticGateway = sroutes.emplace_back();
+                staticGateway["Gateway"].emplace_back(temp.second->gateway());
+                staticGateway["GatewayOnLink"].emplace_back("true");
+            }
+        }
     }
     auto path =
         config::pathForIntfConf(manager.get().getConfDir(), interfaceName());
@@ -2996,6 +3223,16 @@ std::string EthernetInterface::maxPrivilege(std::string priv)
 
     // Property change signal will be sent
     return ChannelAccessIntf::maxPrivilege(std::move(priv));
+}
+
+bool EthernetInterface::emitLLDP(bool value)
+{
+    if (emitLLDP() != EthernetInterfaceIntf::emitLLDP(value))
+    {
+        manager.get().writeLLDPDConfigurationFile();
+        manager.get().reloadLLDPService();
+    }
+    return value;
 }
 
 void EthernetInterface::reloadConfigs()

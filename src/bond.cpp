@@ -59,8 +59,36 @@ Bond::Bond(sdbusplus::bus_t& bus, sdbusplus::message::object_path objPath,
     emit_object_added();
 }
 
+std::string Bond::readPrimary()
+{
+    std::ifstream primaryFile("/sys/class/net/bond0/bonding/primary");
+    if (!primaryFile.is_open())
+    {
+        log<level::INFO>("Bond primary slave file not opened.");
+    }
+    std::string primaryName;
+    std::getline(primaryFile, primaryName);
+    return primaryName;
+}
+
+Bond::ReverseMigration Bond::reverseMigration()
+{
+    auto primaryName = readPrimary();
+    auto primary = eth.manager.get().interfaces.find(primaryName);
+    if (primary == eth.manager.get().interfaces.end())
+    {
+        if (!eth.staticGateways.empty())
+        {
+            elog<InternalFailure>();
+        }
+        return {std::move(primaryName), nullptr};
+    }
+    return {std::move(primaryName), primary->second.get()};
+}
+
 void Bond::delete_()
 {
+    const auto migration = reverseMigration();
     auto intf = eth.interfaceName();
     std::string parentIfName;
     // Remove all configs for the current interface
@@ -92,7 +120,7 @@ void Bond::delete_()
     eth.manager.get().interfaces.erase(it);
 
     eth.manager.get().writeToConfigurationFile();
-    restoreConfiguration(map);
+    restoreConfiguration(map, migration.primaryName, migration.destination);
     std::filesystem::remove(config::pathForIntfConf(confDir, intf), ec);
     std::filesystem::remove(config::pathForIntfDev(confDir, intf), ec);
     std::filesystem::remove(
@@ -168,9 +196,9 @@ void Bond::restoreConfiguration(
     std::map<std::string, std::variant<bool, std::string,
                                        std::vector<std::optional<std::string>>,
                                        uint8_t, uint32_t>>
-        map)
+        map,
+    const std::string& primaryName, EthernetInterface* primary)
 {
-    std::string ifname;
     if (auto it = eth.manager.get().interfaces.find(activeSlave());
         it != eth.manager.get().interfaces.end())
     {
@@ -207,22 +235,12 @@ void Bond::restoreConfiguration(
         }
     }
 
-    writeBondConfiguration(false);
-    std::ifstream tmpIfs("/sys/class/net/bond0/bonding/primary",
-                         std::ifstream::in);
-    if (!tmpIfs.is_open())
-    {
-        log<level::INFO>(
-            "restoreConfiguration primary slave file not opened.\n");
-    }
-
-    std::getline(tmpIfs, ifname);
-    tmpIfs.close();
+    writeBondConfiguration(false, primaryName, primary);
     for (const auto& dirent : std::filesystem::directory_iterator(
              eth.manager.get().getBondingConfBakDir()))
     {
         std::error_code ec;
-        if (dirent.path().filename().generic_string().find(ifname) ==
+        if (dirent.path().filename().generic_string().find(primaryName) ==
             std::string::npos)
         {
             std::filesystem::copy_file(
@@ -253,9 +271,22 @@ void Bond::restoreConfiguration(
 
 void Bond::writeBondConfiguration(bool isActive)
 {
+    if (isActive)
+    {
+        writeBondConfiguration(true, {}, nullptr);
+        return;
+    }
+    const auto migration = reverseMigration();
+    writeBondConfiguration(false, migration.primaryName, migration.destination);
+}
+
+void Bond::writeBondConfiguration(bool isActive,
+                                  const std::string& primaryName,
+                                  EthernetInterface* primary)
+{
     std::ofstream ofs;
-    std::ifstream ifs, tmpIfs;
-    std::string intfName, line, IfaceConfDir, slaveMAC, tmp;
+    std::ifstream ifs;
+    std::string intfName, line, IfaceConfDir, slaveMAC;
     if (isActive)
     {
         ifs.open(config::pathForIntfConf(
@@ -286,23 +317,19 @@ void Bond::writeBondConfiguration(bool isActive)
                 "writeBondConfiguration slave configuration file not opened.\n");
         }
 
-        tmpIfs.open("/sys/class/net/bond0/bonding/primary", std::ifstream::in);
-        if (!tmpIfs.is_open())
+        if (primary != nullptr)
         {
-            log<level::INFO>(
-                "writeBondConfiguration primary slave file file not opened.\n");
+            eth.migrateStaticGateways(*primary);
         }
-
-        std::getline(tmpIfs, tmp);
-        tmpIfs.close();
-        ofs.open(config::pathForIntfConf(eth.manager.get().getConfDir(), tmp));
+        ofs.open(config::pathForIntfConf(eth.manager.get().getConfDir(),
+                                       primaryName));
         if (!ofs.is_open())
         {
             log<level::INFO>(
                 "writeBondConfiguration bond configuration file not opened.\n");
         }
 
-        intfName = fmt::format("Name={}", tmp);
+        intfName = fmt::format("Name={}", primaryName);
     } // else
 
     while (ifs.peek() != EOF)

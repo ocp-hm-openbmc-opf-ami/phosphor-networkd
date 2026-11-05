@@ -1,9 +1,13 @@
 #pragma once
 
 #include <cstdint>
-#include <span>
 #include <tuple>
+
+#include <optional>
+#include <span>
+#include <string>
 #include <vector>
+
 namespace phosphor
 {
 namespace network
@@ -11,25 +15,6 @@ namespace network
 namespace ncsi
 {
 
-/**
- * enum ncsi_nl_channel_attrs - NCSI netlink channel-specific attributes
- *
- * @NCSI_CHANNEL_ATTR_UNSPEC: unspecified attributes to catch errors
- * @NCSI_CHANNEL_ATTR: nested array of channel attributes
- * @NCSI_CHANNEL_ATTR_ID: channel ID
- * @NCSI_CHANNEL_ATTR_VERSION_MAJOR: channel major version number
- * @NCSI_CHANNEL_ATTR_VERSION_MINOR: channel minor version number
- * @NCSI_CHANNEL_ATTR_VERSION_STR: channel version string
- * @NCSI_CHANNEL_ATTR_LINK_STATE: channel link state flags
- * @NCSI_CHANNEL_ATTR_ACTIVE: channels with this flag are in
- *	NCSI_CHANNEL_ACTIVE state
- * @NCSI_CHANNEL_ATTR_FORCED: flag signifying a channel has been set as
- *	preferred
- * @NCSI_CHANNEL_ATTR_VLAN_LIST: nested array of NCSI_CHANNEL_ATTR_VLAN_IDs
- * @NCSI_CHANNEL_ATTR_VLAN_ID: VLAN ID being filtered on this channel
- * @NCSI_CHANNEL_ATTR_FC: Flow Control being set on this channel
- * @NCSI_CHANNEL_ATTR_MAX: highest attribute number
- */
 enum ncsi_nl_channel_attrs
 {
     NCSI_CHANNEL_ATTR_UNSPEC,
@@ -48,67 +33,189 @@ enum ncsi_nl_channel_attrs
     NCSI_CHANNEL_ATTR_MAX = __NCSI_CHANNEL_ATTR_AFTER_LAST - 1
 };
 
-constexpr auto DEFAULT_VALUE = -1;
-constexpr auto NONE = 0;
-
 static std::vector<std::tuple<uint16_t, std::vector<uint16_t>>> pakckageChannel;
 static unsigned int linkStatus;
 
 int sendCommand(int ifindex, int package, int channel, int cmd,
                 std::span<const unsigned char> payload);
-
-/* @brief  This function will ask underlying NCSI driver
- *         to send an OEM command (command type 0x50) with
- *         the specified payload as the OEM data.
- *         This function talks with the NCSI driver over
- *         netlink messages.
- * @param[in] ifindex - Interface Index.
- * @param[in] package - NCSI Package.
- * @param[in] channel - Channel number with in the package.
- * @param[in] payload - OEM data to send.
- * @returns 0 on success and negative value for failure.
- */
 int sendOemCommand(int ifindex, int package, int channel,
                    std::span<const unsigned char> payload);
-
-/* @brief  This function will ask underlying NCSI driver
- *         to set a specific  package or package/channel
- *         combination as the preferred choice.
- *         This function talks with the NCSI driver over
- *         netlink messages.
- * @param[in] ifindex - Interface Index.
- * @param[in] package - NCSI Package.
- * @param[in] channel - Channel number with in the package.
- * @returns 0 on success and negative value for failure.
- */
 int setChannel(int ifindex, int package, int channel);
-
-/* @brief  This function will ask underlying NCSI driver
- *         to clear any preferred setting from the given
- *         interface.
- *         This function talks with the NCSI driver over
- *         netlink messages.
- * @param[in] ifindex - Interface Index.
- * @returns 0 on success and negative value for failure.
- */
 int clearInterface(int ifindex);
-
-/* @brief  This function is used to dump all the info
- *         of the package and the channels underlying
- *         the package.
- * @param[in] ifindex - Interface Index.
- * @param[in] package - NCSI Package.
- * @returns 0 on success and negative value for failure.
- */
 int getInfo(int ifindex, int package);
-
 int getChannelList(
     int ifindex, int package,
     std::vector<std::tuple<uint16_t, std::vector<uint16_t>>>& channelList);
-
 bool deviceAvailable(int ifindex);
-
 bool getLinkStatus(int ifindex);
+
+constexpr auto DEFAULT_VALUE = -1;
+constexpr auto NONE = 0;
+constexpr uint8_t CHANNEL_ID_NONE = 0x1f;
+
+struct ChannelInfo
+{
+    uint32_t id;
+    bool active;
+    bool forced;
+    uint32_t version_major, version_minor;
+    std::string version;
+    uint32_t link_state;
+    std::vector<uint16_t> vlan_ids;
+};
+
+struct PackageInfo
+{
+    uint32_t id;
+    bool forced;
+    std::vector<ChannelInfo> channels;
+};
+
+struct InterfaceInfo
+{
+    std::vector<PackageInfo> packages;
+};
+
+struct NCSICommand
+{
+    /* constructs a message; the payload span is copied into the internal
+     * command vector */
+    NCSICommand(uint8_t opcode, uint8_t package, std::optional<uint8_t> channel,
+                std::span<unsigned char> payload);
+
+    uint8_t getChannel();
+
+    uint8_t opcode;
+    uint8_t package;
+    std::optional<uint8_t> channel;
+    std::vector<unsigned char> payload;
+};
+
+struct NCSIResponse
+{
+    uint8_t opcode;
+    uint8_t response, reason;
+    std::span<unsigned char> payload;
+    std::vector<unsigned char> full_payload;
+
+    // payload is a non-owning span into full_payload. Copying the object
+    // would copy full_payload to a new buffer while leaving payload pointing
+    // to the original buffer, resulting in an invalid span relationship.
+    NCSIResponse() = default;
+    NCSIResponse(const NCSIResponse&) = delete;
+    NCSIResponse& operator=(const NCSIResponse&) = delete;
+
+    // Moving transfers full_payload ownership while preserving payload as
+    // a view into the same underlying buffer.
+    NCSIResponse(NCSIResponse&&) = default;
+    NCSIResponse& operator=(NCSIResponse&&) = default;
+
+    /* Given an incoming response with full_payload set, check that we have
+     * enough data for a correct response, and populate the rest of the struct
+     * to suit
+     */
+    int parseFullPayload();
+};
+
+struct Interface
+{
+    /* @brief  This function will ask underlying NCSI driver
+     *         to send an OEM command (command type 0x50) with
+     *         the specified payload as the OEM data.
+     *         This function talks with the NCSI driver over
+     *         netlink messages.
+     * @param[in] package - NCSI Package.
+     * @param[in] channel - Channel number with in the package.
+     * @param[in] opcode  - NCSI Send Command sub-operation
+     * @param[in] payload - OEM data to send.
+     * @returns the NCSI response message to this command, or no value on error.
+     */
+    virtual std::optional<NCSIResponse> sendCommand(NCSICommand& cmd) = 0;
+
+    /**
+     * @brief Create a string representation of this interface
+     *
+     * @returns a string containing an interface identifier, for logging
+     */
+    virtual std::string toString() = 0;
+
+    /* virtual destructor for vtable */
+    virtual ~Interface() {};
+};
+
+std::string to_string(Interface& interface);
+
+struct NetlinkInterface : Interface
+{
+    /* implementations for Interface */
+    std::optional<NCSIResponse> sendCommand(NCSICommand& cmd) override;
+    std::string toString() override;
+
+    /* @brief  This function will ask underlying NCSI driver
+     *         to set a specific  package or package/channel
+     *         combination as the preferred choice.
+     *         This function talks with the NCSI driver over
+     *         netlink messages.
+     * @param[in] package - NCSI Package.
+     * @param[in] channel - Channel number with in the package.
+     * @returns 0 on success and negative value for failure.
+     */
+    int setChannel(int package, int channel);
+
+    /* @brief  This function will ask underlying NCSI driver
+     *         to clear any preferred setting from the interface.
+     *         This function talks with the NCSI driver over
+     *         netlink messages.
+     * @returns 0 on success and negative value for failure.
+     */
+    int clearInterface();
+
+    /* @brief  This function is used to dump all the info
+     *         of the package and the channels underlying
+     *         the package, or all packages if DEFAULT_VALUE
+     *         is passed
+     * @param[in] package - NCSI Package
+     * @returns an InterfaceInfo with package data the specified package,
+     *          or all packages if none is specified.
+     */
+    std::optional<InterfaceInfo> getInfo(int package);
+
+    /* @brief  This function assigns a mask controlling responses to AEN from a
+     * package.
+     * @param[in] mask - A 32-bit mask integer
+     * @returns 0 on success and negative value for failure.
+     */
+    int setPackageMask(unsigned int mask);
+
+    /* @brief  This function sets the AEN mask for the channels inside the
+     * selected package.
+     * @param[in] package - NCSI Package.
+     * @param[in] mask - A 32-bit mask integer
+     * @returns 0 on success and negative value for failure.
+     */
+    int setChannelMask(int package, unsigned int mask);
+
+    NetlinkInterface(int ifindex);
+
+    int ifindex;
+};
+
+struct MCTPInterface : Interface
+{
+    std::optional<NCSIResponse> sendCommand(NCSICommand& cmd) override;
+    std::string toString() override;
+
+    MCTPInterface(int net, uint8_t eid);
+    ~MCTPInterface();
+
+  private:
+    int sd;
+    int net;
+    uint8_t eid;
+
+    std::optional<uint8_t> allocateIID();
+};
+
 } // namespace ncsi
 } // namespace network
 } // namespace phosphor
