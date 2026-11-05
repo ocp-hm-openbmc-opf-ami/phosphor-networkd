@@ -22,21 +22,21 @@ static auto makeObjPath(std::string_view root, stdplus::InAnyAddr addr)
     return ret;
 }
 
-Neighbor::Neighbor(sdbusplus::bus_t& bus, std::string_view objRoot,
+Neighbor::Neighbor(sdbusplus::bus_t& bus, const sdbusplus::message::object_path& objRoot,
                    stdplus::PinnedRef<EthernetInterface> parent,
                    stdplus::InAnyAddr addr, stdplus::EtherAddr lladdr,
                    uint8_t prefixLength, State state) :
-    Neighbor(bus, makeObjPath(objRoot, addr), parent, addr, lladdr,
-             prefixLength, state)
+    Neighbor(bus, makeObjPath(objRoot.str, addr), parent, addr, lladdr,
+             prefixLength, state, std::monostate())
 {}
 
-Neighbor::Neighbor(sdbusplus::bus_t& bus,
-                   sdbusplus::message::object_path objPath,
+Neighbor::Neighbor(sdbusplus::bus_t& bus, sdbusplus::message::object_path objPath,
                    stdplus::PinnedRef<EthernetInterface> parent,
                    stdplus::InAnyAddr addr, stdplus::EtherAddr lladdr,
-                   uint8_t prefixLength, State state) :
-    NeighborObj(bus, objPath.str.c_str(), NeighborObj::action::defer_emit),
-    parent(parent), objPath(std::move(objPath))
+                   uint8_t prefixLength, State state,
+                   std::monostate /*unused*/) :
+    NeighborObj(bus, objPath.str.c_str(), NeighborObj::action::defer_emit), parent(parent),
+    objPath(objPath)
 {
     NeighborObj::ipAddress(stdplus::toStr(addr), true);
     NeighborObj::macAddress(stdplus::toStr(lladdr), true);

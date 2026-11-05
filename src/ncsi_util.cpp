@@ -1,16 +1,26 @@
 #include "ncsi_util.hpp"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/mctp.h>
 #include <linux/ncsi.h>
 #include <netlink/genl/ctrl.h>
 #include <netlink/genl/genl.h>
 #include <netlink/netlink.h>
+#include <unistd.h>
 
 #include <phosphor-logging/lg2.hpp>
 #include <stdplus/numeric/str.hpp>
 #include <stdplus/str/buf.hpp>
 
-#include <iomanip>
+#include <algorithm>
+#include <cstring>
 #include <iostream>
+#include <memory>
+#include <optional>
+#include <span>
+#include <sstream>
+#include <system_error>
 #include <vector>
 
 namespace phosphor
@@ -20,27 +30,40 @@ namespace network
 namespace ncsi
 {
 
-using CallBack = int (*)(struct nl_msg* msg, void* arg);
-/* Reason for False Positive - Any potential exceptions are handled internally
- */
-/* coverity[Uncaught exception : FALSE] */
-static stdplus::StrBuf toHexStr(std::span<const uint8_t> c) noexcept
+static const char* mctp_iid_path = "/run/ncsi-mctp-iids";
+
+NCSICommand::NCSICommand(uint8_t opcode, uint8_t package,
+                         std::optional<uint8_t> channel,
+                         std::span<unsigned char> payload) :
+    opcode(opcode), package(package), channel(channel)
 {
-    stdplus::StrBuf ret;
-    if (c.empty())
+    this->payload.assign(payload.begin(), payload.end());
+}
+
+uint8_t NCSICommand::getChannel()
+{
+    return channel.value_or(CHANNEL_ID_NONE);
+}
+
+using CallBack = int (*)(struct nl_msg* msg, void* arg);
+
+static stdplus::StrBuf toHexStr(std::span<const uint8_t> bytes) noexcept
+{
+    stdplus::StrBuf result;
+    if (bytes.empty())
     {
-        return ret;
+        return result;
     }
-    stdplus::IntToStr<16, uint8_t> its;
-    auto oit = ret.append(c.size() * 3 - 1);
-    auto cit = c.begin();
-    oit = its(oit, *cit++, 2);
-    for (; cit != c.end(); ++cit)
+    stdplus::IntToStr<16, uint8_t> converter;
+    auto output = result.append(bytes.size() * 3 - 1);
+    auto current = bytes.begin();
+    output = converter(output, *current++, 2);
+    for (; current != bytes.end(); ++current)
     {
-        *oit++ = ' ';
-        oit = its(oit, *cit, 2);
+        *output++ = ' ';
+        output = converter(output, *current, 2);
     }
-    return ret;
+    return result;
 }
 
 namespace internal
@@ -58,30 +81,49 @@ struct NCSIPacketHeader
     uint32_t rsvd[2];
 };
 
-class Command
+struct NCSIResponsePayload
+{
+    uint16_t response;
+    uint16_t reason;
+};
+
+class NetlinkCommand
 {
   public:
-    Command() = delete;
-    ~Command() = default;
-    Command(const Command&) = delete;
-    Command& operator=(const Command&) = delete;
-    Command(Command&&) = default;
-    Command& operator=(Command&&) = default;
-    Command(
-        int c, int nc = DEFAULT_VALUE,
+    NetlinkCommand() = delete;
+    ~NetlinkCommand() = default;
+    NetlinkCommand(const NetlinkCommand&) = delete;
+    NetlinkCommand& operator=(const NetlinkCommand&) = delete;
+    NetlinkCommand(NetlinkCommand&&) = default;
+    NetlinkCommand& operator=(NetlinkCommand&&) = default;
+    NetlinkCommand(
+        int ncsiCmd, int operation = DEFAULT_VALUE,
         std::span<const unsigned char> p = std::span<const unsigned char>()) :
-        cmd(c), ncsi_cmd(nc), payload(p)
+        ncsi_cmd(ncsiCmd), operation(operation), payload(p)
     {}
 
-    int cmd;
     int ncsi_cmd;
+    int operation;
     std::span<const unsigned char> payload;
 };
 
 using nlMsgPtr = std::unique_ptr<nl_msg, decltype(&::nlmsg_free)>;
 using nlSocketPtr = std::unique_ptr<nl_sock, decltype(&::nl_socket_free)>;
 
+struct infoCallBackContext
+{
+    InterfaceInfo* info;
+};
+
 CallBack infoCallBack = [](struct nl_msg* msg, void* arg) {
+    if (arg == nullptr)
+    {
+        std::cerr << "Internal error: invalid info callback context"
+                  << std::endl;
+        return -1;
+    }
+
+    struct infoCallBackContext* info = (struct infoCallBackContext*)arg;
     using namespace phosphor::network::ncsi;
     auto nlh = nlmsg_hdr(msg);
 
@@ -103,56 +145,52 @@ CallBack infoCallBack = [](struct nl_msg* msg, void* arg) {
         {NLA_FLAG, 0, 0},   {NLA_NESTED, 0, 0}, {NLA_UNSPEC, 0, 0},
     };
 
-    *(int*)arg = 0;
-
     auto ret = genlmsg_parse(nlh, 0, tb, NCSI_ATTR_MAX, ncsiPolicy);
     if (!tb[NCSI_ATTR_PACKAGE_LIST])
     {
-        lg2::error("No Packages");
+        std::cerr << "No Packages" << std::endl;
         return -1;
     }
 
     auto attrTgt = static_cast<nlattr*>(nla_data(tb[NCSI_ATTR_PACKAGE_LIST]));
     if (!attrTgt)
     {
-        lg2::error("Package list attribute is null");
+        std::cerr << "Package list attribute is null" << std::endl;
         return -1;
     }
 
     auto rem = nla_len(tb[NCSI_ATTR_PACKAGE_LIST]);
-    linkStatus = 0;
     nla_for_each_nested(attrTgt, tb[NCSI_ATTR_PACKAGE_LIST], rem)
     {
-        pakckageChannel.clear();
         ret = nla_parse_nested(packagetb, NCSI_PKG_ATTR_MAX, attrTgt,
                                packagePolicy);
         if (ret < 0)
         {
-            lg2::error("Failed to parse package nested");
+            std::cerr << "Failed to parse package nested" << std::endl;
             return -1;
         }
 
-        auto attrID = nla_get_u32(packagetb[NCSI_PKG_ATTR_ID]);
+        PackageInfo pkg;
+
         if (packagetb[NCSI_PKG_ATTR_ID])
         {
-            lg2::debug("Package has id : {ATTR_ID}", "ATTR_ID", lg2::hex,
-                       attrID);
+            auto attrID = nla_get_u32(packagetb[NCSI_PKG_ATTR_ID]);
+            pkg.id = attrID;
         }
         else
         {
-            lg2::debug("Package with no id");
+            std::cout << "Package with no id" << std::endl;
         }
 
         if (packagetb[NCSI_PKG_ATTR_FORCED])
         {
-            lg2::debug("This package is forced");
+            pkg.forced = true;
         }
 
         auto channelListTarget = static_cast<nlattr*>(
             nla_data(packagetb[NCSI_PKG_ATTR_CHANNEL_LIST]));
 
         auto channelrem = nla_len(packagetb[NCSI_PKG_ATTR_CHANNEL_LIST]);
-        std::vector<uint16_t> channels;
         nla_for_each_nested(channelListTarget,
                             packagetb[NCSI_PKG_ATTR_CHANNEL_LIST], channelrem)
         {
@@ -160,24 +198,380 @@ CallBack infoCallBack = [](struct nl_msg* msg, void* arg) {
                                    channelListTarget, channelPolicy);
             if (ret < 0)
             {
+                std::cerr << "Failed to parse channel nested" << std::endl;
+                continue;
+            }
+
+            ChannelInfo chan{};
+
+            if (channeltb[NCSI_CHANNEL_ATTR_ID])
+            {
+                chan.id = nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_ID]);
+                chan.active = !!channeltb[NCSI_CHANNEL_ATTR_ACTIVE];
+                chan.forced = !!channeltb[NCSI_CHANNEL_ATTR_FORCED];
+            }
+            else
+            {
+                std::cout << "Channel with no ID" << std::endl;
+                continue;
+            }
+
+            if (channeltb[NCSI_CHANNEL_ATTR_VERSION_MAJOR])
+            {
+                chan.version_major =
+                    nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_VERSION_MAJOR]);
+            }
+            if (channeltb[NCSI_CHANNEL_ATTR_VERSION_MINOR])
+            {
+                chan.version_minor =
+                    nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_VERSION_MINOR]);
+            }
+            if (channeltb[NCSI_CHANNEL_ATTR_VERSION_STR])
+            {
+                chan.version =
+                    nla_get_string(channeltb[NCSI_CHANNEL_ATTR_VERSION_STR]);
+            }
+            if (channeltb[NCSI_CHANNEL_ATTR_LINK_STATE])
+            {
+                chan.link_state =
+                    nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_LINK_STATE]);
+            }
+            if (channeltb[NCSI_CHANNEL_ATTR_VLAN_LIST])
+            {
+                auto vids = channeltb[NCSI_CHANNEL_ATTR_VLAN_LIST];
+                auto vid = static_cast<nlattr*>(nla_data(vids));
+                auto len = nla_len(vids);
+                while (nla_ok(vid, len))
+                {
+                    auto id = nla_get_u16(vid);
+                    chan.vlan_ids.push_back(id);
+                    vid = nla_next(vid, &len);
+                }
+            }
+            pkg.channels.push_back(chan);
+        }
+
+        info->info->packages.push_back(pkg);
+    }
+    return static_cast<int>(NL_STOP);
+};
+
+struct sendCallBackContext
+{
+    NCSIResponse resp;
+};
+
+CallBack sendCallBack = [](struct nl_msg* msg, void* arg) {
+    using namespace phosphor::network::ncsi;
+    auto nlh = nlmsg_hdr(msg);
+    struct nlattr* tb[NCSI_ATTR_MAX + 1] = {nullptr};
+    static struct nla_policy ncsiPolicy[NCSI_ATTR_MAX + 1] = {
+        {NLA_UNSPEC, 0, 0}, {NLA_U32, 0, 0}, {NLA_NESTED, 0, 0},
+        {NLA_U32, 0, 0},    {NLA_U32, 0, 0}, {NLA_BINARY, 0, 0},
+        {NLA_FLAG, 0, 0},   {NLA_U32, 0, 0}, {NLA_U32, 0, 0},
+    };
+
+    if (arg == nullptr)
+    {
+        std::cerr << "Internal error: invalid send callback context"
+                  << std::endl;
+        return -1;
+    }
+
+    struct sendCallBackContext* ctx = (struct sendCallBackContext*)arg;
+
+    auto ret = genlmsg_parse(nlh, 0, tb, NCSI_ATTR_MAX, ncsiPolicy);
+    if (ret)
+    {
+        std::cerr << "Failed to parse message" << std::endl;
+        return ret;
+    }
+
+    if (tb[NCSI_ATTR_DATA] == nullptr)
+    {
+        std::cerr << "Response: No data" << std::endl;
+        return -1;
+    }
+
+    size_t data_len = nla_len(tb[NCSI_ATTR_DATA]);
+    unsigned char* data = (unsigned char*)nla_data(tb[NCSI_ATTR_DATA]);
+
+    ctx->resp.full_payload.assign(data, data + data_len);
+
+    int rc = ctx->resp.parseFullPayload();
+    if (rc)
+    {
+        return -1;
+    }
+
+    return static_cast<int>(NL_STOP);
+};
+
+int applyCmd(const NetlinkInterface& interface, const NetlinkCommand& cmd,
+             int package = DEFAULT_VALUE, int channel = DEFAULT_VALUE,
+             int flags = NONE, CallBack function = nullptr, void* arg = nullptr,
+             bool legacy = false)
+{
+    int callbackPending = function ? 1 : 0;
+    nlSocketPtr socket(nl_socket_alloc(), &::nl_socket_free);
+    if (socket == nullptr)
+    {
+        std::cerr << "Unable to allocate memory for the socket" << std::endl;
+        return -ENOMEM;
+    }
+
+    auto ret = genl_connect(socket.get());
+    if (ret < 0)
+    {
+        std::cerr << "Failed to open the socket , RC : " << ret << std::endl;
+        return ret;
+    }
+
+    auto driverID = genl_ctrl_resolve(socket.get(), "NCSI");
+    if (driverID < 0)
+    {
+        std::cerr << "Failed to resolve, RC : " << ret << std::endl;
+        return driverID;
+    }
+
+    nlMsgPtr msg(nlmsg_alloc(), &::nlmsg_free);
+    if (msg == nullptr)
+    {
+        std::cerr << "Unable to allocate memory for the message" << std::endl;
+        return -ENOMEM;
+    }
+
+    const auto* msgHdr = genlmsg_put(msg.get(), NL_AUTO_PORT, NL_AUTO_SEQ,
+                                     driverID, 0, flags, cmd.ncsi_cmd, 0);
+    if (!msgHdr)
+    {
+        std::cerr << "Unable to add the netlink headers , COMMAND : "
+                  << cmd.ncsi_cmd << std::endl;
+        return -ENOMEM;
+    }
+
+    if (package != DEFAULT_VALUE)
+    {
+        ret = nla_put_u32(msg.get(), ncsi_nl_attrs::NCSI_ATTR_PACKAGE_ID,
+                          package);
+        if (ret < 0)
+        {
+            std::cerr << "Failed to set the attribute , RC : " << ret
+                      << " PACKAGE " << package << std::endl;
+            return ret;
+        }
+    }
+
+    if (channel != DEFAULT_VALUE)
+    {
+        ret = nla_put_u32(msg.get(), ncsi_nl_attrs::NCSI_ATTR_CHANNEL_ID,
+                          channel);
+        if (ret < 0)
+        {
+            std::cerr << "Failed to set the attribute , RC : " << ret
+                      << " CHANNEL : " << channel << std::endl;
+            return ret;
+        }
+    }
+
+    ret = nla_put_u32(msg.get(), ncsi_nl_attrs::NCSI_ATTR_IFINDEX,
+                      interface.ifindex);
+    if (ret < 0)
+    {
+        std::cerr << "Failed to set the attribute , RC : " << ret
+                  << " INTERFACE : " << interface.ifindex << std::endl;
+        return ret;
+    }
+
+    if ((cmd.ncsi_cmd == ncsi_nl_commands::NCSI_CMD_SET_PACKAGE_MASK) ||
+        (cmd.ncsi_cmd == ncsi_nl_commands::NCSI_CMD_SET_CHANNEL_MASK))
+    {
+        if (cmd.payload.size() != sizeof(unsigned int))
+        {
+            std::cerr << "Package/Channel mask must be 32-bits" << std::endl;
+            return -EINVAL;
+        }
+        int maskAttr =
+            cmd.ncsi_cmd == ncsi_nl_commands::NCSI_CMD_SET_PACKAGE_MASK
+                ? NCSI_ATTR_PACKAGE_MASK
+                : NCSI_ATTR_CHANNEL_MASK;
+        ret = nla_put_u32(
+            msg.get(), maskAttr,
+            *(reinterpret_cast<const unsigned int*>(cmd.payload.data())));
+        if (ret < 0)
+        {
+            std::cerr << "Failed to set the mask attribute, RC : " << ret
+                      << std::endl;
+            return ret;
+        }
+    }
+    else if (cmd.ncsi_cmd == ncsi_nl_commands::NCSI_CMD_SEND_CMD &&
+             (!legacy || cmd.operation != DEFAULT_VALUE))
+    {
+        std::vector<unsigned char> pl(
+            sizeof(NCSIPacketHeader) + cmd.payload.size());
+        NCSIPacketHeader* hdr = reinterpret_cast<NCSIPacketHeader*>(pl.data());
+
+        std::copy(cmd.payload.begin(), cmd.payload.end(),
+                  pl.begin() + sizeof(NCSIPacketHeader));
+
+        hdr->type = cmd.operation;
+        hdr->length = htons(cmd.payload.size());
+
+        ret = nla_put(msg.get(), ncsi_nl_attrs::NCSI_ATTR_DATA, pl.size(),
+                      pl.data());
+        if (ret < 0)
+        {
+            std::cerr << "Failed to set the data attribute, RC : " << ret
+                      << std::endl;
+            return ret;
+        }
+
+        if (!legacy)
+        {
+            nl_socket_disable_auto_ack(socket.get());
+        }
+        nl_socket_disable_seq_check(socket.get());
+    }
+
+    if (legacy)
+    {
+        if (function)
+        {
+            nl_socket_modify_cb(socket.get(), NL_CB_VALID, NL_CB_CUSTOM,
+                                function, &callbackPending);
+        }
+    }
+    else
+    {
+        enum nl_cb_kind cb_kind = function ? NL_CB_CUSTOM : NL_CB_DEFAULT;
+        nl_socket_modify_cb(socket.get(), NL_CB_VALID, cb_kind, function, arg);
+    }
+
+    ret = nl_send_auto(socket.get(), msg.get());
+    if (ret < 0)
+    {
+        std::cerr << "Failed to send the message , RC : " << ret << std::endl;
+        return ret;
+    }
+
+    if (legacy)
+    {
+        struct timeval timeout;
+        timeout.tv_sec = 1;
+        timeout.tv_usec = 500;
+        if (setsockopt(nl_socket_get_fd(socket.get()), SOL_SOCKET, SO_RCVTIMEO,
+                       &timeout, sizeof(timeout)) < 0)
+        {
+            lg2::debug("Unable to set socket timeout...\n");
+        }
+        do
+        {
+            ret = nl_recvmsgs_default(socket.get());
+            if (ret < 0)
+            {
+                lg2::error("Failed to receive the message , RC : {RC}", "RC", ret);
+                break;
+            }
+        } while (callbackPending);
+        return ret;
+    }
+
+    ret = nl_recvmsgs_default(socket.get());
+    if (ret < 0)
+    {
+        std::cerr << "Failed to receive the message , RC : " << ret
+                  << std::endl;
+        return ret;
+    }
+
+    return 0;
+}
+
+CallBack legacyInfoCallBack = [](struct nl_msg* msg, void* arg) {
+    if (arg == nullptr)
+    {
+        lg2::error("Internal error: invalid info callback context");
+        return -1;
+    }
+    auto nlh = nlmsg_hdr(msg);
+    struct nlattr* tb[NCSI_ATTR_MAX + 1] = {nullptr};
+    struct nla_policy ncsiPolicy[NCSI_ATTR_MAX + 1] = {
+        {NLA_UNSPEC, 0, 0}, {NLA_U32, 0, 0}, {NLA_NESTED, 0, 0},
+        {NLA_U32, 0, 0}, {NLA_U32, 0, 0},
+    };
+    struct nlattr* packagetb[NCSI_PKG_ATTR_MAX + 1] = {nullptr};
+    struct nla_policy packagePolicy[NCSI_PKG_ATTR_MAX + 1] = {
+        {NLA_UNSPEC, 0, 0}, {NLA_NESTED, 0, 0}, {NLA_U32, 0, 0},
+        {NLA_FLAG, 0, 0}, {NLA_NESTED, 0, 0},
+    };
+    struct nlattr* channeltb[NCSI_CHANNEL_ATTR_MAX + 1] = {nullptr};
+    struct nla_policy channelPolicy[NCSI_CHANNEL_ATTR_MAX + 1] = {
+        {NLA_UNSPEC, 0, 0}, {NLA_NESTED, 0, 0}, {NLA_U32, 0, 0},
+        {NLA_FLAG, 0, 0}, {NLA_NESTED, 0, 0}, {NLA_UNSPEC, 0, 0},
+    };
+    *static_cast<int*>(arg) = 0;
+    auto ret = genlmsg_parse(nlh, 0, tb, NCSI_ATTR_MAX, ncsiPolicy);
+    if (!tb[NCSI_ATTR_PACKAGE_LIST])
+    {
+        lg2::error("No Packages");
+        return -1;
+    }
+    auto attrTgt = static_cast<nlattr*>(nla_data(tb[NCSI_ATTR_PACKAGE_LIST]));
+    if (!attrTgt)
+    {
+        lg2::error("Package list attribute is null");
+        return -1;
+    }
+    auto rem = nla_len(tb[NCSI_ATTR_PACKAGE_LIST]);
+    linkStatus = 0;
+    nla_for_each_nested(attrTgt, tb[NCSI_ATTR_PACKAGE_LIST], rem)
+    {
+        pakckageChannel.clear();
+        ret = nla_parse_nested(packagetb, NCSI_PKG_ATTR_MAX, attrTgt, packagePolicy);
+        if (ret < 0)
+        {
+            lg2::error("Failed to parse package nested");
+            return -1;
+        }
+        uint32_t attrID = 0;
+        if (packagetb[NCSI_PKG_ATTR_ID])
+        {
+            attrID = nla_get_u32(packagetb[NCSI_PKG_ATTR_ID]);
+            lg2::debug("Package has id : {ATTR_ID}", "ATTR_ID", lg2::hex, attrID);
+        }
+        else
+        {
+            lg2::debug("Package with no id");
+            return -1;
+        }
+        if (packagetb[NCSI_PKG_ATTR_FORCED])
+        {
+            lg2::debug("This package is forced");
+        }
+        auto channelListTarget = static_cast<nlattr*>(
+            nla_data(packagetb[NCSI_PKG_ATTR_CHANNEL_LIST]));
+        auto channelrem = nla_len(packagetb[NCSI_PKG_ATTR_CHANNEL_LIST]);
+        std::vector<uint16_t> channels;
+        nla_for_each_nested(channelListTarget, packagetb[NCSI_PKG_ATTR_CHANNEL_LIST], channelrem)
+        {
+            ret = nla_parse_nested(channeltb, NCSI_CHANNEL_ATTR_MAX, channelListTarget, channelPolicy);
+            if (ret < 0)
+            {
                 lg2::error("Failed to parse channel nested");
                 return -1;
             }
-
             if (channeltb[NCSI_CHANNEL_ATTR_ID])
             {
                 auto channel = nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_ID]);
                 if (channeltb[NCSI_CHANNEL_ATTR_ACTIVE])
                 {
-                    lg2::debug("Channel Active : {CHANNEL}", "CHANNEL",
-                               lg2::hex, channel);
+                    lg2::debug("Channel Active : {CHANNEL}", "CHANNEL", lg2::hex, channel);
                 }
                 else
                 {
-                    lg2::debug("Channel Not Active : {CHANNEL}", "CHANNEL",
-                               lg2::hex, channel);
+                    lg2::debug("Channel Not Active : {CHANNEL}", "CHANNEL", lg2::hex, channel);
                 }
-
                 if (channeltb[NCSI_CHANNEL_ATTR_FORCED])
                 {
                     lg2::debug("Channel is forced");
@@ -188,41 +582,31 @@ CallBack infoCallBack = [](struct nl_msg* msg, void* arg) {
             {
                 lg2::debug("Channel with no ID");
             }
-
             if (channeltb[NCSI_CHANNEL_ATTR_VERSION_MAJOR])
             {
-                auto major =
-                    nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_VERSION_MAJOR]);
-                lg2::debug("Channel Major Version : {CHANNEL_MAJOR_VERSION}",
-                           "CHANNEL_MAJOR_VERSION", lg2::hex, major);
+                auto major = nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_VERSION_MAJOR]);
+                lg2::debug("Channel Major Version : {CHANNEL_MAJOR_VERSION}", "CHANNEL_MAJOR_VERSION", lg2::hex, major);
             }
             if (channeltb[NCSI_CHANNEL_ATTR_VERSION_MINOR])
             {
-                auto minor =
-                    nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_VERSION_MINOR]);
-                lg2::debug("Channel Minor Version : {CHANNEL_MINOR_VERSION}",
-                           "CHANNEL_MINOR_VERSION", lg2::hex, minor);
+                auto minor = nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_VERSION_MINOR]);
+                lg2::debug("Channel Minor Version : {CHANNEL_MINOR_VERSION}", "CHANNEL_MINOR_VERSION", lg2::hex, minor);
             }
             if (channeltb[NCSI_CHANNEL_ATTR_VERSION_STR])
             {
-                auto str =
-                    nla_get_string(channeltb[NCSI_CHANNEL_ATTR_VERSION_STR]);
-                lg2::debug("Channel Version Str : {CHANNEL_VERSION_STR}",
-                           "CHANNEL_VERSION_STR", str);
+                auto version = nla_get_string(channeltb[NCSI_CHANNEL_ATTR_VERSION_STR]);
+                lg2::debug("Channel Version Str : {CHANNEL_VERSION_STR}", "CHANNEL_VERSION_STR", version);
             }
             if (channeltb[NCSI_CHANNEL_ATTR_LINK_STATE])
             {
-                auto link =
-                    nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_LINK_STATE]);
-                lg2::debug("Channel Link State : {LINK_STATE}", "LINK_STATE",
-                           lg2::hex, link);
+                auto link = nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_LINK_STATE]);
+                lg2::debug("Channel Link State : {LINK_STATE}", "LINK_STATE", lg2::hex, link);
                 linkStatus |= link;
             }
             if (channeltb[NCSI_CHANNEL_ATTR_FC])
             {
-                auto fc = nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_FC]);
-                lg2::debug("Channel Flow Control : {LINK_STATE}", "LINK_STATE",
-                           lg2::hex, fc);
+                auto flowControl = nla_get_u32(channeltb[NCSI_CHANNEL_ATTR_FC]);
+                lg2::debug("Channel Flow Control : {LINK_STATE}", "LINK_STATE", lg2::hex, flowControl);
             }
             if (channeltb[NCSI_CHANNEL_ATTR_VLAN_LIST])
             {
@@ -238,262 +622,108 @@ CallBack infoCallBack = [](struct nl_msg* msg, void* arg) {
                 }
             }
         }
-
         pakckageChannel.push_back(std::make_tuple(attrID, std::move(channels)));
     }
-    return (int)NL_SKIP;
+    return static_cast<int>(NL_SKIP);
 };
 
-CallBack sendCallBack = [](struct nl_msg* msg, void* arg) {
-    using namespace phosphor::network::ncsi;
+CallBack legacySendCallBack = [](struct nl_msg* msg, void* arg) {
+    if (arg == nullptr)
+    {
+        lg2::error("Internal error: invalid send callback context");
+        return -1;
+    }
     auto nlh = nlmsg_hdr(msg);
     struct nlattr* tb[NCSI_ATTR_MAX + 1] = {nullptr};
     static struct nla_policy ncsiPolicy[NCSI_ATTR_MAX + 1] = {
         {NLA_UNSPEC, 0, 0}, {NLA_U32, 0, 0}, {NLA_NESTED, 0, 0},
-        {NLA_U32, 0, 0},    {NLA_U32, 0, 0}, {NLA_BINARY, 0, 0},
-        {NLA_FLAG, 0, 0},   {NLA_U32, 0, 0}, {NLA_U32, 0, 0},
+        {NLA_U32, 0, 0}, {NLA_U32, 0, 0}, {NLA_BINARY, 0, 0},
+        {NLA_FLAG, 0, 0}, {NLA_U32, 0, 0}, {NLA_U32, 0, 0},
     };
-
-    *(int*)arg = 0;
-
+    *static_cast<int*>(arg) = 0;
     auto ret = genlmsg_parse(nlh, 0, tb, NCSI_ATTR_MAX, ncsiPolicy);
     if (ret)
     {
         lg2::error("Failed to parse package");
         return ret;
     }
-
     if (tb[NCSI_ATTR_DATA] == nullptr)
     {
         lg2::error("Response: No data");
         return -1;
     }
-
-    auto data_len = nla_len(tb[NCSI_ATTR_DATA]) - sizeof(NCSIPacketHeader);
-    unsigned char* data =
-        (unsigned char*)nla_data(tb[NCSI_ATTR_DATA]) + sizeof(NCSIPacketHeader);
-
-    // Dump the response to stdout. Enhancement: option to save response data
-    auto str = toHexStr(std::span<const unsigned char>(data, data_len));
-    lg2::debug("Response {DATA_LEN} bytes: {DATA}", "DATA_LEN", data_len,
-               "DATA", str);
-
+    size_t dataLength = nla_len(tb[NCSI_ATTR_DATA]);
+    if (dataLength < sizeof(NCSIPacketHeader))
+    {
+        lg2::error("Response: Not enough data for a packet header");
+        return -1;
+    }
+    auto data = static_cast<const unsigned char*>(nla_data(tb[NCSI_ATTR_DATA])) + sizeof(NCSIPacketHeader);
+    dataLength -= sizeof(NCSIPacketHeader);
+    auto bytes = toHexStr(std::span<const unsigned char>(data, dataLength));
+    lg2::debug("Response {DATA_LEN} bytes: {DATA}", "DATA_LEN", dataLength, "DATA", bytes);
     return 0;
 };
-
-int applyCmd(int ifindex, const Command& cmd, int package = DEFAULT_VALUE,
-             int channel = DEFAULT_VALUE, int flags = NONE,
-             CallBack function = nullptr)
-{
-    int cb_ret = 0;
-    nlSocketPtr socket(nl_socket_alloc(), &::nl_socket_free);
-    if (socket == nullptr)
-    {
-        lg2::error("Unable to allocate memory for the socket");
-        return -ENOMEM;
-    }
-
-    auto ret = genl_connect(socket.get());
-    if (ret < 0)
-    {
-        lg2::error("Failed to open the socket , RC : {RC}", "RC", ret);
-        return ret;
-    }
-
-    auto driverID = genl_ctrl_resolve(socket.get(), "NCSI");
-    if (driverID < 0)
-    {
-        lg2::error("Failed to resolve, RC : {RC}", "RC", ret);
-        return driverID;
-    }
-
-    nlMsgPtr msg(nlmsg_alloc(), &::nlmsg_free);
-    if (msg == nullptr)
-    {
-        lg2::error("Unable to allocate memory for the message");
-        return -ENOMEM;
-    }
-
-    auto msgHdr = genlmsg_put(msg.get(), 0, 0, driverID, 0, flags, cmd.cmd, 0);
-    if (!msgHdr)
-    {
-        lg2::error("Unable to add the netlink headers , COMMAND : {COMMAND}",
-                   "COMMAND", cmd.cmd);
-        return -ENOMEM;
-    }
-
-    if (package != DEFAULT_VALUE)
-    {
-        ret = nla_put_u32(msg.get(), ncsi_nl_attrs::NCSI_ATTR_PACKAGE_ID,
-                          package);
-        if (ret < 0)
-        {
-            lg2::error("Failed to set the attribute , RC : {RC} PACKAGE "
-                       "{PACKAGE}",
-                       "RC", ret, "PACKAGE", lg2::hex, package);
-            return ret;
-        }
-    }
-
-    if (channel != DEFAULT_VALUE)
-    {
-        ret = nla_put_u32(msg.get(), ncsi_nl_attrs::NCSI_ATTR_CHANNEL_ID,
-                          channel);
-        if (ret < 0)
-        {
-            lg2::error("Failed to set the attribute , RC : {RC} CHANNEL : "
-                       "{CHANNEL}",
-                       "RC", ret, "CHANNEL", lg2::hex, channel);
-            return ret;
-        }
-    }
-
-    ret = nla_put_u32(msg.get(), ncsi_nl_attrs::NCSI_ATTR_IFINDEX, ifindex);
-    if (ret < 0)
-    {
-        lg2::error("Failed to set the attribute , RC : {RC} INTERFACE : "
-                   "{INTERFACE}",
-                   "RC", ret, "INTERFACE", lg2::hex, ifindex);
-        return ret;
-    }
-
-    if (cmd.ncsi_cmd != DEFAULT_VALUE)
-    {
-        std::vector<unsigned char> pl(
-            sizeof(NCSIPacketHeader) + cmd.payload.size());
-        NCSIPacketHeader* hdr = (NCSIPacketHeader*)pl.data();
-
-        std::copy(cmd.payload.begin(), cmd.payload.end(),
-                  pl.begin() + sizeof(NCSIPacketHeader));
-
-        hdr->type = cmd.ncsi_cmd;
-        hdr->length = htons(cmd.payload.size());
-
-        ret = nla_put(msg.get(), ncsi_nl_attrs::NCSI_ATTR_DATA, pl.size(),
-                      pl.data());
-        if (ret < 0)
-        {
-            lg2::error("Failed to set the data attribute, RC : {RC}", "RC",
-                       ret);
-            return ret;
-        }
-
-        nl_socket_disable_seq_check(socket.get());
-    }
-
-    if (function)
-    {
-        cb_ret = 1;
-
-        // Add a callback function to the socket
-        nl_socket_modify_cb(socket.get(), NL_CB_VALID, NL_CB_CUSTOM, function,
-                            &cb_ret);
-    }
-
-    ret = nl_send_auto(socket.get(), msg.get());
-    if (ret < 0)
-    {
-        lg2::error("Failed to send the message , RC : {RC}", "RC", ret);
-        return ret;
-    }
-
-    struct timeval timeout;
-    timeout.tv_sec = 1;
-    timeout.tv_usec = 500;
-    if (setsockopt(nl_socket_get_fd(socket.get()), SOL_SOCKET, SO_RCVTIMEO,
-                   &timeout, sizeof(timeout)) < 0)
-        lg2::debug("Unable to set socket timeout...\n");
-
-    do
-    {
-        ret = nl_recvmsgs_default(socket.get());
-        if (ret < 0)
-        {
-            lg2::error("Failed to receive the message , RC : {RC}", "RC", ret);
-            break;
-        }
-    } while (cb_ret);
-
-    return ret;
-}
 
 } // namespace internal
 
 int sendCommand(int ifindex, int package, int channel, int cmd,
                 std::span<const unsigned char> payload)
 {
-    lg2::debug("Send Command, CHANNEL : {CHANNEL} , PACKAGE : {PACKAGE}, "
-               "INTERFACE_INDEX: {INTERFACE_INDEX}",
+    lg2::debug("Send Command, CHANNEL : {CHANNEL} , PACKAGE : {PACKAGE}, INTERFACE_INDEX: {INTERFACE_INDEX}",
                "CHANNEL", lg2::hex, channel, "PACKAGE", lg2::hex, package,
                "INTERFACE_INDEX", lg2::hex, ifindex);
     if (!payload.empty())
     {
         lg2::debug("Payload: {PAYLOAD}", "PAYLOAD", toHexStr(payload));
     }
-
-    return internal::applyCmd(
-        ifindex,
-        internal::Command(ncsi_nl_commands::NCSI_CMD_SEND_CMD, cmd, payload),
-        package, channel, NONE, internal::sendCallBack);
+    return internal::applyCmd(NetlinkInterface(ifindex),
+        internal::NetlinkCommand(ncsi_nl_commands::NCSI_CMD_SEND_CMD, cmd, payload),
+        package, channel, NONE, internal::legacySendCallBack, nullptr, true);
 }
 
 int sendOemCommand(int ifindex, int package, int channel,
                    std::span<const unsigned char> payload)
 {
     constexpr auto cmd = 0x50;
-
-    lg2::debug("Send OEM Command, CHANNEL : {CHANNEL} , PACKAGE : {PACKAGE}, "
-               "INTERFACE_INDEX: {INTERFACE_INDEX}",
+    lg2::debug("Send OEM Command, CHANNEL : {CHANNEL} , PACKAGE : {PACKAGE}, INTERFACE_INDEX: {INTERFACE_INDEX}",
                "CHANNEL", lg2::hex, channel, "PACKAGE", lg2::hex, package,
                "INTERFACE_INDEX", lg2::hex, ifindex);
     if (!payload.empty())
     {
         lg2::debug("Payload: {PAYLOAD}", "PAYLOAD", toHexStr(payload));
     }
-
-    return internal::applyCmd(
-        ifindex,
-        internal::Command(ncsi_nl_commands::NCSI_CMD_SEND_CMD, cmd, payload),
-        package, channel, NONE, internal::sendCallBack);
+    return internal::applyCmd(NetlinkInterface(ifindex),
+        internal::NetlinkCommand(ncsi_nl_commands::NCSI_CMD_SEND_CMD, cmd, payload),
+        package, channel, NONE, internal::legacySendCallBack, nullptr, true);
 }
 
 int setChannel(int ifindex, int package, int channel)
 {
-    lg2::debug(
-        "Set CHANNEL : {CHANNEL} , PACKAGE : {PACKAGE}, INTERFACE_INDEX: "
-        "{INTERFACE_INDEX}",
-        "CHANNEL", lg2::hex, channel, "PACKAGE", lg2::hex, package,
-        "INTERFACE_INDEX", lg2::hex, ifindex);
-    return internal::applyCmd(
-        ifindex, internal::Command(ncsi_nl_commands::NCSI_CMD_SET_INTERFACE),
-        package, channel);
+    lg2::debug("Set CHANNEL : {CHANNEL} , PACKAGE : {PACKAGE}, INTERFACE_INDEX: {INTERFACE_INDEX}",
+               "CHANNEL", lg2::hex, channel, "PACKAGE", lg2::hex, package,
+               "INTERFACE_INDEX", lg2::hex, ifindex);
+    return internal::applyCmd(NetlinkInterface(ifindex),
+        internal::NetlinkCommand(ncsi_nl_commands::NCSI_CMD_SET_INTERFACE),
+        package, channel, NONE, nullptr, nullptr, true);
 }
 
 int clearInterface(int ifindex)
 {
-    lg2::debug("ClearInterface , INTERFACE_INDEX : {INTERFACE_INDEX}",
-               "INTERFACE_INDEX", lg2::hex, ifindex);
-    return internal::applyCmd(
-        ifindex, internal::Command(ncsi_nl_commands::NCSI_CMD_CLEAR_INTERFACE));
+    lg2::debug("ClearInterface , INTERFACE_INDEX : {INTERFACE_INDEX}", "INTERFACE_INDEX", lg2::hex, ifindex);
+    return internal::applyCmd(NetlinkInterface(ifindex),
+        internal::NetlinkCommand(ncsi_nl_commands::NCSI_CMD_CLEAR_INTERFACE),
+        DEFAULT_VALUE, DEFAULT_VALUE, NONE, nullptr, nullptr, true);
 }
 
 int getInfo(int ifindex, int package)
 {
-    lg2::debug(
-        "Get Info , PACKAGE : {PACKAGE}, INTERFACE_INDEX: {INTERFACE_INDEX}",
-        "PACKAGE", lg2::hex, package, "INTERFACE_INDEX", lg2::hex, ifindex);
-    if (package == DEFAULT_VALUE)
-    {
-        return internal::applyCmd(
-            ifindex, internal::Command(ncsi_nl_commands::NCSI_CMD_PKG_INFO),
-            package, DEFAULT_VALUE, NLM_F_DUMP, internal::infoCallBack);
-    }
-    else
-    {
-        return internal::applyCmd(ifindex, ncsi_nl_commands::NCSI_CMD_PKG_INFO,
-                                  package, DEFAULT_VALUE, NONE,
-                                  internal::infoCallBack);
-    }
+    lg2::debug("Get Info , PACKAGE : {PACKAGE}, INTERFACE_INDEX: {INTERFACE_INDEX}",
+               "PACKAGE", lg2::hex, package, "INTERFACE_INDEX", lg2::hex, ifindex);
+    return internal::applyCmd(NetlinkInterface(ifindex),
+        internal::NetlinkCommand(ncsi_nl_commands::NCSI_CMD_PKG_INFO),
+        package, DEFAULT_VALUE, package == DEFAULT_VALUE ? NLM_F_DUMP : NONE,
+        internal::legacyInfoCallBack, nullptr, true);
 }
 
 int getChannelList(
@@ -503,8 +733,7 @@ int getChannelList(
     int ret = getInfo(ifindex, package);
     if (ret < 0)
     {
-        lg2::debug(
-            "getChannelList. Unable to get the information fo NCSI interface.");
+        lg2::debug("getChannelList. Unable to get the information fo NCSI interface.");
     }
     else
     {
@@ -524,13 +753,416 @@ bool getLinkStatus(int ifindex)
     int ret = getInfo(ifindex, -1);
     if (ret < 0)
     {
-        lg2::debug(
-            "getLinkStatus. Unable to get the information fo NCSI interface.");
+        lg2::debug("getLinkStatus. Unable to get the information fo NCSI interface.");
         return false;
     }
-
     return (linkStatus & 0x01) == 1 ? true : false;
 }
+
+std::string to_string(Interface& interface)
+{
+    return interface.toString();
+}
+
+NetlinkInterface::NetlinkInterface(int ifindex) : ifindex(ifindex) {}
+
+std::string NetlinkInterface::toString()
+{
+    return std::to_string(ifindex);
+}
+
+std::optional<NCSIResponse> NetlinkInterface::sendCommand(NCSICommand& cmd)
+{
+    std::cout << "Send Command, CHANNEL : " << std::hex << (int)cmd.getChannel()
+              << " , PACKAGE : " << (int)cmd.package << " , INTERFACE: " << this
+              << std::dec << std::endl;
+
+    internal::sendCallBackContext ctx{};
+
+    internal::NetlinkCommand nl_cmd(ncsi_nl_commands::NCSI_CMD_SEND_CMD,
+                                    cmd.opcode, cmd.payload);
+
+    int rc = internal::applyCmd(*this, nl_cmd, cmd.package, cmd.getChannel(),
+                                NONE, internal::sendCallBack, &ctx);
+
+    if (rc < 0)
+    {
+        return {};
+    }
+
+    return std::move(ctx.resp);
+}
+
+int NetlinkInterface::setChannel(int package, int channel)
+{
+    std::cout << "Set CHANNEL : " << std::hex << channel << " , PACKAGE : "
+              << package << " , INTERFACE : " << this << std::dec << std::endl;
+
+    internal::NetlinkCommand cmd(ncsi_nl_commands::NCSI_CMD_SET_INTERFACE);
+
+    return internal::applyCmd(*this, cmd, package, channel);
+}
+
+int NetlinkInterface::clearInterface()
+{
+    std::cout << "ClearInterface , INTERFACE : " << this << std::endl;
+
+    internal::NetlinkCommand cmd(ncsi_nl_commands::NCSI_CMD_CLEAR_INTERFACE);
+    return internal::applyCmd(*this, cmd);
+}
+
+std::optional<InterfaceInfo> NetlinkInterface::getInfo(int package)
+{
+    int rc, flags = package == DEFAULT_VALUE ? NLM_F_DUMP : NONE;
+    InterfaceInfo info;
+
+    std::cout << "Get Info , PACKAGE : " << std::hex << package
+              << " , INTERFACE: " << this << std::dec << std::endl;
+
+    struct internal::infoCallBackContext ctx = {
+        .info = &info,
+    };
+
+    internal::NetlinkCommand cmd(ncsi_nl_commands::NCSI_CMD_PKG_INFO);
+
+    rc = internal::applyCmd(*this, cmd, package, DEFAULT_VALUE, flags,
+                            internal::infoCallBack, &ctx);
+
+    if (rc < 0)
+    {
+        return {};
+    }
+
+    return info;
+}
+
+int NetlinkInterface::setPackageMask(unsigned int mask)
+{
+    std::cout << "Set Package Mask , INTERFACE: " << this
+              << " MASK: " << std::hex << mask << std::dec << std::endl;
+    auto payload = std::span<const unsigned char>(
+        reinterpret_cast<const unsigned char*>(&mask),
+        reinterpret_cast<const unsigned char*>(&mask) + sizeof(decltype(mask)));
+
+    internal::NetlinkCommand cmd(ncsi_nl_commands::NCSI_CMD_SET_PACKAGE_MASK, 0,
+                                 payload);
+    return internal::applyCmd(*this, cmd);
+}
+
+int NetlinkInterface::setChannelMask(int package, unsigned int mask)
+{
+    std::cout << "Set Channel Mask , INTERFACE: " << this
+              << " , PACKAGE : " << std::hex << package << " MASK: " << mask
+              << std::dec << std::endl;
+    auto payload = std::span<const unsigned char>(
+        reinterpret_cast<const unsigned char*>(&mask),
+        reinterpret_cast<const unsigned char*>(&mask) + sizeof(decltype(mask)));
+
+    internal::NetlinkCommand cmd(ncsi_nl_commands::NCSI_CMD_SET_CHANNEL_MASK, 0,
+                                 payload);
+    return internal::applyCmd(*this, cmd);
+}
+
+int NCSIResponse::parseFullPayload()
+{
+    if (this->full_payload.size() < sizeof(internal::NCSIPacketHeader) +
+                                        sizeof(internal::NCSIResponsePayload))
+    {
+        std::cerr << "Response: Not enough data for a response message"
+                  << std::endl;
+        return -1;
+    }
+
+    internal::NCSIPacketHeader* respHeader =
+        reinterpret_cast<decltype(respHeader)>(this->full_payload.data());
+
+    unsigned int payloadLen = ntohs(respHeader->length & htons(0x0fff));
+    /* we have determined that the payload size is larger than *respHeader,
+     * so cannot underflow here */
+    if (payloadLen > this->full_payload.size() - sizeof(*respHeader))
+    {
+        std::cerr << "Invalid header length " << payloadLen << " (vs "
+                  << (this->full_payload.size() - sizeof(*respHeader))
+                  << ") in response" << std::endl;
+        return -1;
+    }
+
+    this->opcode = respHeader->type;
+    this->payload =
+        std::span(this->full_payload.begin() + sizeof(*respHeader), payloadLen);
+
+    internal::NCSIResponsePayload* respPayload =
+        reinterpret_cast<decltype(respPayload)>(this->payload.data());
+    this->response = ntohs(respPayload->response);
+    this->reason = ntohs(respPayload->reason);
+
+    return 0;
+}
+
+static const uint8_t MCTP_TYPE_NCSI = 2;
+
+struct NCSIResponsePayload
+{
+    uint16_t response;
+    uint16_t reason;
+};
+
+std::optional<NCSIResponse> MCTPInterface::sendCommand(NCSICommand& cmd)
+{
+    static constexpr uint8_t mcid = 0; /* no need to distinguish controllers */
+    static constexpr size_t maxRespLen = 16384;
+    size_t payloadLen, padLen;
+    ssize_t wlen, rlen;
+
+    payloadLen = cmd.payload.size();
+
+    auto tmp = allocateIID();
+    if (!tmp.has_value())
+    {
+        return {};
+    }
+    uint8_t iid = *tmp;
+
+    internal::NCSIPacketHeader cmdHeader{};
+    cmdHeader.MCID = mcid;
+    cmdHeader.revision = 1;
+    cmdHeader.id = iid;
+    cmdHeader.type = cmd.opcode;
+    cmdHeader.channel = (uint8_t)(cmd.package << 5 | cmd.getChannel());
+    cmdHeader.length = htons(payloadLen);
+
+    struct iovec iov[3];
+    iov[0].iov_base = &cmdHeader;
+    iov[0].iov_len = sizeof(cmdHeader);
+    iov[1].iov_base = cmd.payload.data();
+    iov[1].iov_len = payloadLen;
+
+    /* the checksum must appear on a 4-byte boundary */
+    padLen = 4 - (payloadLen & 0x3);
+    if (padLen == 4)
+    {
+        padLen = 0;
+    }
+    uint8_t crc32buf[8] = {};
+    /* todo: set csum; zeros currently indicate no checksum present */
+    uint32_t crc32 = 0;
+
+    memcpy(crc32buf + padLen, &crc32, sizeof(crc32));
+    padLen += sizeof(crc32);
+
+    iov[2].iov_base = crc32buf;
+    iov[2].iov_len = padLen;
+
+    struct sockaddr_mctp addr = {};
+    addr.smctp_family = AF_MCTP;
+    addr.smctp_network = net;
+    addr.smctp_addr.s_addr = eid;
+    addr.smctp_tag = MCTP_TAG_OWNER;
+    addr.smctp_type = MCTP_TYPE_NCSI;
+
+    struct msghdr msg = {};
+    msg.msg_name = &addr;
+    msg.msg_namelen = sizeof(addr);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 3;
+
+    wlen = sendmsg(sd, &msg, 0);
+    if (wlen < 0)
+    {
+        std::stringstream ss;
+        std::cout << "Failed to send MCTP message, ERRNO: " << -errno
+                  << std::endl;
+
+        return {};
+    }
+    else if ((size_t)wlen != sizeof(cmdHeader) + payloadLen + padLen)
+    {
+        std::cout << "Short write sending MCTP message, LEN: " << wlen
+                  << std::endl;
+        return {};
+    }
+
+    internal::NCSIPacketHeader* respHeader;
+    NCSIResponsePayload* respPayload = nullptr;
+    NCSIResponse resp{};
+
+    resp.full_payload.resize(maxRespLen);
+    iov[0].iov_len = resp.full_payload.size();
+    iov[0].iov_base = resp.full_payload.data();
+
+    msg.msg_name = &addr;
+    msg.msg_namelen = sizeof(addr);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+
+    /* we have set SO_RCVTIMEO, so this won't block forever... */
+    rlen = recvmsg(sd, &msg, MSG_TRUNC);
+    if (rlen < 0)
+    {
+        std::cerr << "Failed to read MCTP response, ERRNO: " << -rlen
+                  << std::endl;
+        return {};
+    }
+    else if ((size_t)rlen < sizeof(*respHeader) + sizeof(*respPayload))
+    {
+        std::cerr << "Short read receiving MCTP message, LEN: " << rlen
+                  << std::endl;
+        return {};
+    }
+    else if ((size_t)rlen > maxRespLen)
+    {
+        std::cerr << "MCTP response is too large, LEN: " << rlen << std::endl;
+        return {};
+    }
+
+    resp.full_payload.resize(rlen);
+
+    respHeader =
+        reinterpret_cast<decltype(respHeader)>(resp.full_payload.data());
+
+    /* header validation */
+    if (respHeader->MCID != mcid)
+    {
+        std::cerr << "Invalid MCID " << std::hex << (int)respHeader->MCID
+                  << std::dec << " in response" << std::endl;
+        return {};
+    }
+
+    if (respHeader->id != iid)
+    {
+        std::cerr << "Invalid IID " << std::hex << (int)respHeader->id
+                  << std::dec << " in response" << std::endl;
+        return {};
+    }
+
+    if (respHeader->type != (cmd.opcode | 0x80))
+    {
+        std::cerr << "Invalid opcode " << std::hex << (int)respHeader->type
+                  << std::dec << " in response" << std::endl;
+        return {};
+    }
+
+    int rc = resp.parseFullPayload();
+    if (rc)
+    {
+        return {};
+    }
+
+    return resp;
+}
+
+std::string MCTPInterface::toString()
+{
+    return std::to_string(net) + "," + std::to_string(eid);
+}
+
+MCTPInterface::MCTPInterface(int net, uint8_t eid) : net(net), eid(eid)
+{
+    static const struct timeval receiveTimeout = {
+        .tv_sec = 1,
+        .tv_usec = 0,
+    };
+
+    int _sd = socket(AF_MCTP, SOCK_DGRAM, 0);
+    if (_sd < 0)
+    {
+        throw std::system_error(errno, std::system_category(),
+                                "Can't create MCTP socket");
+    }
+
+    int rc = setsockopt(_sd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout,
+                        sizeof(receiveTimeout));
+    if (rc != 0)
+    {
+        throw std::system_error(errno, std::system_category(),
+                                "Can't set socket receive timemout");
+    }
+
+    sd = _sd;
+}
+
+MCTPInterface::~MCTPInterface()
+{
+    close(sd);
+}
+
+/* Small fd wrapper to provide RAII semantics, closing the IID file descriptor
+ * when we go out of scope.
+ */
+struct IidFd
+{
+    int fd;
+    IidFd(int _fd) : fd(_fd) {};
+    ~IidFd()
+    {
+        close(fd);
+    };
+};
+
+std::optional<uint8_t> MCTPInterface::allocateIID()
+{
+    int fd = open(mctp_iid_path, O_RDWR | O_CREAT, 0600);
+    if (fd < 0)
+    {
+        std::cerr << "Error opening IID database " << mctp_iid_path << ": "
+                  << strerror(errno) << std::endl;
+        return {};
+    }
+
+    IidFd iidFd(fd);
+
+    /* lock while we read/modity/write; the lock will be short-lived, so
+     * we keep it simple and lock the entire file range
+     */
+    struct flock flock = {
+        .l_type = F_WRLCK,
+        .l_whence = SEEK_SET,
+        .l_start = 0,
+        .l_len = 0,
+        .l_pid = 0,
+    };
+
+    int rc = fcntl(iidFd.fd, F_OFD_SETLKW, &flock);
+    if (rc)
+    {
+        std::cerr << "Error locking IID database " << mctp_iid_path << ": "
+                  << strerror(errno) << std::endl;
+        return {};
+    }
+
+    /* An EOF (rc == 0) would indicate that we don't yet have an entry for that
+     * eid, which we handle as iid = 0.
+     */
+    uint8_t iid = 0;
+    rc = pread(iidFd.fd, &iid, sizeof(iid), eid);
+    if (rc < 0)
+    {
+        std::cerr << "Error reading IID database " << mctp_iid_path << ": "
+                  << strerror(errno) << std::endl;
+        return {};
+    }
+
+    /* DSP0222 defines valid IIDs in the range [1, 0xff], so manually wrap */
+    if (iid == 0xff)
+    {
+        iid = 1;
+    }
+    else
+    {
+        iid++;
+    }
+
+    rc = pwrite(iidFd.fd, &iid, sizeof(iid), eid);
+    if (rc != sizeof(iid))
+    {
+        std::cerr << "Error writing IID database " << mctp_iid_path << ": "
+                  << strerror(errno) << std::endl;
+        return {};
+    }
+
+    return iid;
+}
+
 } // namespace ncsi
 } // namespace network
 } // namespace phosphor

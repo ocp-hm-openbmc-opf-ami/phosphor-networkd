@@ -53,8 +53,7 @@ IPAddress::IPAddress(sdbusplus::bus_t& bus, std::string_view objRoot,
     IPAddress(bus, makeObjPath(objRoot, addr), parent, addr, origin, idx)
 {}
 
-IPAddress::IPAddress(sdbusplus::bus_t& bus,
-                     sdbusplus::message::object_path objPath,
+IPAddress::IPAddress(sdbusplus::bus_t& bus, sdbusplus::message::object_path objPath,
                      stdplus::PinnedRef<EthernetInterface> parent,
                      stdplus::SubnetAny addr, AddressOrigin origin,
                      uint8_t idx) :

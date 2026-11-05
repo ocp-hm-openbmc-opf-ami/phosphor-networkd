@@ -4,6 +4,7 @@
 #include <stdplus/raw.hpp>
 #include <stdplus/zstring_view.hpp>
 
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -90,11 +91,21 @@ constexpr stdplus::InAnyAddr addrFromBuf(int family, std::string_view buf)
     throw std::invalid_argument("Unrecognized family");
 }
 
+/** @brief Check if an IPv6 address is link-local (fe80::/10)
+ *  @param[in] addr - IPv6 address to check
+ *  @return true if link-local, false otherwise
+ */
+constexpr bool isIPv6LinkLocal(const stdplus::In6Addr& addr) noexcept
+{
+    auto bytes = stdplus::raw::asView<const uint8_t>(addr);
+    return (bytes[0] == 0xfe) && ((bytes[1] & 0xc0) == 0x80);
+}
+
 /** @brief Converts the interface name into a u-boot environment
  *         variable that would hold its ethernet address.
  *
  *  @param[in] intf - interface name
- *  @return The name of th environment key
+ *  @return The name of the environment key
  */
 std::optional<std::string> interfaceToUbootEthAddr(std::string_view intf);
 
@@ -183,11 +194,29 @@ std::string getDHCPVendorClassIdentifier(const config::Parser& config);
  */
 // InterfaceList getInterfaces();
 
+/** @brief Read LLDP configuration from lldpd conf file
+ */
+std::map<std::string, bool> parseLLDPConf();
+
 namespace internal
 {
 
+/**
+ * @brief Validates if a string is a valid NTP server
+ * Accepts: IPv4, IPv6, FQDN, and hostnames
+ * @param[in] server - NTP server string
+ * @return true if valid, false otherwise
+ */
+bool isValidNtpServer(const std::string& server);
+
+/** @brief Validates if a string is a valid hostname per RFC 952/1123
+ *  @param[in] hostname - hostname string to validate
+ *  @return true if valid, false otherwise
+ */
+bool isHostnameValid(const std::string& hostname);
+
 /* @brief runs the given command in child process.
- * @param[in] path - path of the binary file which needs to be execeuted.
+ * @param[in] path - path of the binary file which needs to be executed.
  * @param[in] args - arguments of the command.
  */
 void executeCommandinChildProcess(stdplus::zstring_view path, char** args);
@@ -196,16 +225,15 @@ void executeCommandinChildProcess(stdplus::zstring_view path, char** args);
 std::string_view getIgnoredInterfacesEnv();
 
 /** @brief Parse the comma separated interface names */
-std::unordered_set<std::string_view> parseInterfaces(
-    std::string_view interfaces);
+std::unordered_set<std::string> parseInterfaces(std::string_view interfaces);
 
 /** @brief Get the ignored interfaces */
-const std::unordered_set<std::string_view>& getIgnoredInterfaces();
+const std::unordered_set<std::string>& getIgnoredInterfaces();
 
 } // namespace internal
 
 /* @brief runs the given command in child process.
- * @param[in] path -path of the binary file which needs to be execeuted.
+ * @param[in] path -path of the binary file which needs to be executed.
  * @param[in] tArgs - arguments of the command.
  */
 template <typename... ArgTypes>

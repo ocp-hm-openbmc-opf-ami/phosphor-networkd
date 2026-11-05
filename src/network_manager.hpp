@@ -3,6 +3,9 @@
 #include "dns_updater.hpp"
 #include "ethernet_interface.hpp"
 #include "firewall_configuration.hpp"
+#if !NSUPDATE_SUPPORT
+#include "hostname_manager.hpp"
+#endif
 #include "system_configuration.hpp"
 #include "types.hpp"
 #if ENABLE_BOND_SUPPORT
@@ -77,6 +80,10 @@ class Manager : public ManagerIface
     /** @brief write the network conf file with the in-memory objects.
      */
     void writeToConfigurationFile();
+
+    /** @brief write the lldp conf file
+     */
+    void writeLLDPDConfigurationFile();
 
     /** @brief Adds a single interface to the interface map */
     void addInterface(const InterfaceInfo& info);
@@ -168,6 +175,10 @@ class Manager : public ManagerIface
         reload.get().schedule();
     }
 
+    /** Reload LLDP configuration
+     */
+    void reloadLLDPService();
+
     /** @brief Persistent map of EthernetInterface dbus objects and their names
      */
     stdplus::string_umap<std::unique_ptr<EthernetInterface>> interfaces;
@@ -234,6 +245,9 @@ class Manager : public ManagerIface
 #if NSUPDATE_SUPPORT
     /** @brief pointer to ddns conf object. */
     std::unique_ptr<dns::Configuration> ddnsConf = nullptr;
+#else
+    /** @brief pointer to hostname mgr object. */
+    std::unique_ptr<HostnameManager> hostnameManager = nullptr;
 #endif
     /** @brief Network Configuration directory. */
     std::filesystem::path confDir;
@@ -254,7 +268,7 @@ class Manager : public ManagerIface
     std::vector<fu2::unique_function<void()>> reloadPreHooks;
     std::vector<fu2::unique_function<void()>> reloadPostHooks;
 
-    /** @brief Handles the recipt of an adminstrative state string */
+    /** @brief Handles the receipt of an administrative state string */
     void handleAdminState(std::string_view state, unsigned ifidx);
 
     /** @brief Creates the interface in the maps */

@@ -9,6 +9,7 @@
 #include <xyz/openbmc_project/Object/Delete/server.hpp>
 
 #include <string_view>
+#include <variant>
 
 namespace phosphor
 {
@@ -39,7 +40,7 @@ class Neighbor : public NeighborObj
      *  @param[in] prefixLength - Prefix Length.
      *  @param[in] state - The state of the neighbor entry.
      */
-    Neighbor(sdbusplus::bus_t& bus, std::string_view objRoot,
+    Neighbor(sdbusplus::bus_t& bus, const sdbusplus::message::object_path& objRoot,
              stdplus::PinnedRef<EthernetInterface> parent,
              stdplus::InAnyAddr addr, stdplus::EtherAddr lladdr,
              uint8_t prefixLength, State state);
@@ -57,7 +58,7 @@ class Neighbor : public NeighborObj
     using NeighborObj::prefixLength;
     uint8_t prefixLength(uint8_t) override;
 
-    inline const auto& getObjPath() const
+    inline const sdbusplus::message::object_path& getObjPath() const
     {
         return objPath;
     }
@@ -72,7 +73,7 @@ class Neighbor : public NeighborObj
     Neighbor(sdbusplus::bus_t& bus, sdbusplus::message::object_path objPath,
              stdplus::PinnedRef<EthernetInterface> parent,
              stdplus::InAnyAddr addr, stdplus::EtherAddr lladdr,
-             uint8_t prefixLength, State state);
+             uint8_t prefixLength, State state, std::monostate /*unused*/);
 };
 
 } // namespace network

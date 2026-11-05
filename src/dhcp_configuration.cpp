@@ -28,9 +28,9 @@ constexpr auto DNS_INTERFACE = "xyz.openbmc_project.Network.DDNS";
 #endif
 
 Configuration::Configuration(
-    sdbusplus::bus_t& bus, stdplus::const_zstring objPath,
+    sdbusplus::bus_t& bus, const sdbusplus::message::object_path& objPath,
     stdplus::PinnedRef<EthernetInterface> parent, DHCPType type) :
-    Iface(bus, objPath.c_str(), Iface::action::defer_emit), parent(parent)
+    Iface(bus, objPath.str.c_str(), Iface::action::defer_emit), parent(parent)
 {
     config::Parser conf(config::pathForIntfConf(
         parent.get().manager.get().getConfDir(), parent.get().interfaceName()));

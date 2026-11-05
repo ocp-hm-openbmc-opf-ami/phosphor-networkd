@@ -12,14 +12,20 @@
 
 #include <phosphor-logging/elog-errors.hpp>
 #include <phosphor-logging/lg2.hpp>
+#if __has_include(<stdplus/net/addr/hostname.hpp>)
+#include <stdplus/net/addr/hostname.hpp>
+#endif
+#include <stdplus/net/addr/ip.hpp>
 #include <stdplus/numeric/str.hpp>
 #include <stdplus/str/buf.hpp>
 #include <stdplus/str/cat.hpp>
 #include <xyz/openbmc_project/Common/error.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <regex>
@@ -37,50 +43,157 @@ namespace network
 using std::literals::string_view_literals::operator""sv;
 using namespace phosphor::logging;
 using namespace sdbusplus::xyz::openbmc_project::Common::Error;
+static constexpr std::string_view lldpdConfigFilePath = "/etc/lldpd.conf";
 
 namespace internal
 {
 
+static bool isSpace(char c) noexcept
+{
+    return std::isspace(static_cast<unsigned char>(c)) != 0;
+}
+
+bool isValidNtpServer(const std::string& server)
+{
+    // Try IP validation (IPv4 or IPv6)
+    try
+    {
+        stdplus::fromStr<stdplus::InAnyAddr>(server);
+        return true;
+    }
+    catch (...)
+    {
+        // Not an IP, try hostname
+    }
+
+    // Try hostname validation
+    try
+    {
+        return isHostnameValid(server);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+bool isHostnameValid(const std::string& hostname)
+{
+#if __has_include(<stdplus/net/addr/hostname.hpp>)
+    try
+    {
+        stdplus::fromStr<stdplus::Hostname>(hostname);
+        return true;
+    }
+    catch (const std::invalid_argument&)
+    {
+        return false;
+    }
+#else
+    std::string_view remaining(hostname);
+    if (remaining.ends_with('.'))
+    {
+        remaining.remove_suffix(1);
+    }
+    if (remaining.empty() || remaining.size() > 253)
+    {
+        return false;
+    }
+    while (!remaining.empty())
+    {
+        const auto separator = remaining.find('.');
+        const auto label = remaining.substr(0, separator);
+        if (label.empty() || label.size() > 63 || label.front() == '-' ||
+            label.back() == '-')
+        {
+            return false;
+        }
+        bool numeric = true;
+        for (const char character : label)
+        {
+            const bool digit = character >= '0' && character <= '9';
+            const bool alpha = (character >= 'A' && character <= 'Z') ||
+                               (character >= 'a' && character <= 'z');
+            if (!digit && !alpha && character != '-')
+            {
+                return false;
+            }
+            numeric = numeric && digit;
+        }
+        if (separator == remaining.npos)
+        {
+            return !numeric;
+        }
+        remaining.remove_prefix(separator + 1);
+    }
+    return false;
+#endif
+}
+
 void executeCommandinChildProcess(stdplus::zstring_view path, char** args)
 {
-    using namespace std::string_literals;
+    auto logCmdFailure = [&](std::string_view statusMsg) {
+        stdplus::StrBuf buf;
+        stdplus::strAppend(buf, "`"sv, path, "`"sv);
+        for (size_t i = 0; args[i] != nullptr; ++i)
+        {
+            stdplus::strAppend(buf, " `"sv, args[i], "`"sv);
+        }
+        buf.push_back('\0');
+        lg2::error("Unable to execute command {CMD}: {STATUS}", "CMD",
+                   buf.data(), "STATUS", statusMsg);
+    };
+
     pid_t pid = fork();
 
     if (pid == 0)
     {
         execv(path.c_str(), args);
-        exit(255);
+        _exit(127);
     }
-    else if (pid < 0)
+
+    if (pid < 0)
     {
         auto error = errno;
         lg2::error("Error occurred during fork: {ERRNO}", "ERRNO", error);
         elog<InternalFailure>();
     }
-    else if (pid > 0)
-    {
-        int status;
-        while (waitpid(pid, &status, 0) == -1)
-        {
-            if (errno != EINTR)
-            {
-                status = -1;
-                break;
-            }
-        }
 
-        if (status < 0)
+    int status = 0;
+    while (waitpid(pid, &status, 0) == -1)
+    {
+        if (errno != EINTR)
         {
-            stdplus::StrBuf buf;
-            stdplus::strAppend(buf, "`"sv, path, "`"sv);
-            for (size_t i = 0; args[i] != nullptr; ++i)
-            {
-                stdplus::strAppend(buf, " `"sv, args[i], "`"sv);
-            }
-            buf.push_back('\0');
-            lg2::error("Unable to execute the command {CMD}: {STATUS}", "CMD",
-                       buf.data(), "STATUS", status);
+            auto error = errno;
+            lg2::error("Error occurred during waitpid: {ERRNO}", "ERRNO",
+                       error);
             elog<InternalFailure>();
+        }
+    }
+
+    if (WIFSIGNALED(status))
+    {
+        logCmdFailure(stdplus::strCat("terminated by signal "sv,
+                                      std::to_string(WTERMSIG(status))));
+        return;
+    }
+
+    if (!WIFEXITED(status))
+    {
+        logCmdFailure("child terminated abnormally");
+        return;
+    }
+
+    int rc = WEXITSTATUS(status);
+    if (rc != 0)
+    {
+        if (rc == 127)
+        {
+            logCmdFailure("execv failed (exit 127)");
+        }
+        else
+        {
+            logCmdFailure(stdplus::strCat("exit code "sv, std::to_string(rc)));
         }
     }
 }
@@ -97,25 +210,24 @@ std::string_view getIgnoredInterfacesEnv()
 }
 
 /** @brief Parse the comma separated interface names */
-std::unordered_set<std::string_view> parseInterfaces(
-    std::string_view interfaces)
+std::unordered_set<std::string> parseInterfaces(std::string_view interfaces)
 {
-    std::unordered_set<std::string_view> result;
+    std::unordered_set<std::string> result;
     while (true)
     {
         auto sep = interfaces.find(',');
         auto interface = interfaces.substr(0, sep);
-        while (!interface.empty() && std::isspace(interface.front()))
+        while (!interface.empty() && isSpace(interface.front()))
         {
             interface.remove_prefix(1);
         }
-        while (!interface.empty() && std::isspace(interface.back()))
+        while (!interface.empty() && isSpace(interface.back()))
         {
             interface.remove_suffix(1);
         }
         if (!interface.empty())
         {
-            result.insert(interface);
+            result.emplace(interface);
         }
         if (sep == interfaces.npos)
         {
@@ -127,7 +239,7 @@ std::unordered_set<std::string_view> parseInterfaces(
 }
 
 /** @brief Get the ignored interfaces */
-const std::unordered_set<std::string_view>& getIgnoredInterfaces()
+const std::unordered_set<std::string>& getIgnoredInterfaces()
 {
     static auto ignoredInterfaces = parseInterfaces(getIgnoredInterfacesEnv());
     return ignoredInterfaces;
@@ -811,5 +923,43 @@ void isSameSeries(std::string ipStr, std::string gwStr, uint8_t prefixLength)
 }
 
 } // namespace ip_address
+
+std::map<std::string, bool> parseLLDPConf()
+{
+    std::ifstream lldpdConfig(lldpdConfigFilePath.data());
+    std::map<std::string, bool> portStatus;
+
+    if (!lldpdConfig.is_open())
+    {
+        return portStatus;
+    }
+
+    std::string line;
+    while (std::getline(lldpdConfig, line))
+    {
+        std::string configurePortsStr = "configure ports ";
+        std::string lldpStatusStr = "lldp status ";
+        size_t portStart = line.find(configurePortsStr);
+        if (portStart != std::string::npos)
+        {
+            portStart += configurePortsStr.size();
+            size_t portEnd = line.find(' ', portStart);
+            if (portEnd == std::string::npos)
+            {
+                portEnd = line.length();
+            }
+            std::string portName = line.substr(portStart, portEnd - portStart);
+            size_t pos = line.find(lldpStatusStr);
+            if (pos != std::string::npos)
+            {
+                std::string statusStr = line.substr(pos + lldpStatusStr.size());
+                portStatus[portName] = (statusStr == "disabled") ? false : true;
+            }
+        }
+    }
+    lldpdConfig.close();
+    return portStatus;
+}
+
 } // namespace network
 } // namespace phosphor

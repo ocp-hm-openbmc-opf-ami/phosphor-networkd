@@ -6,6 +6,7 @@
 #include <linux/rtnetlink.h>
 #include <linux/sockios.h>
 #include <net/if.h>
+#include <unistd.h>
 
 #include <phosphor-logging/lg2.hpp>
 #include <stdplus/fd/create.hpp>
@@ -13,6 +14,7 @@
 #include <stdplus/util/cexec.hpp>
 
 #include <algorithm>
+#include <cstring>
 #include <format>
 #include <optional>
 #include <stdexcept>
@@ -90,7 +92,8 @@ EthInfo getEthInfo(stdplus::zstring_view ifname)
                [&](const ifreq&) {
                    return EthInfo{.autoneg = edata.autoneg != 0,
                                   .duplex = edata.duplex,
-                                  .speed = edata.speed};
+                                  .speed = edata.speed,
+                                  .fullDuplex = (edata.duplex == DUPLEX_FULL)};
                },
                &edata)
         .value_or(EthInfo{});
@@ -181,6 +184,106 @@ void deleteIntf(unsigned idx)
             throw std::runtime_error(
                 std::format("Failed to delete `{}`: {}", idx, strerror(err)));
         });
+}
+
+bool deleteLinkLocalIPv4ViaNetlink(unsigned ifidx, const stdplus::SubnetAny& ip)
+{
+    bool success = false;
+
+    std::visit(
+        [&](const auto& wrappedAddr) {
+            using T = std::decay_t<decltype(wrappedAddr)>;
+            if constexpr (std::is_same_v<T, stdplus::In4Addr>)
+            {
+                in_addr addr = static_cast<in_addr>(wrappedAddr);
+
+                if ((ntohl(addr.s_addr) & 0xFFFF0000) != 0xA9FE0000)
+                    return;
+
+                int sock = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+                if (sock < 0)
+                {
+                    lg2::error("Failed to open the NETLINK_ROUTE socket");
+                    return;
+                }
+
+                sockaddr_nl nladdr{};
+                nladdr.nl_family = AF_NETLINK;
+
+                if (bind(sock, reinterpret_cast<sockaddr*>(&nladdr),
+                         sizeof(nladdr)) < 0)
+                {
+                    lg2::error("Failed to bind the NETLINK_ROUTE socket");
+                    close(sock);
+                    return;
+                }
+
+                struct
+                {
+                    nlmsghdr nlh;
+                    ifaddrmsg ifa;
+                    char buf[256];
+                } req{};
+
+                req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(ifaddrmsg));
+                req.nlh.nlmsg_type = RTM_DELADDR;
+                req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+                req.ifa.ifa_family = AF_INET;
+                req.ifa.ifa_index = ifidx;
+                req.ifa.ifa_prefixlen = ip.getPfx();
+
+                rtattr* rta = reinterpret_cast<rtattr*>(req.buf);
+                rta->rta_type = IFA_LOCAL;
+                rta->rta_len = RTA_LENGTH(sizeof(in_addr));
+                memcpy(RTA_DATA(rta), &addr, sizeof(in_addr));
+
+                req.nlh.nlmsg_len += rta->rta_len;
+
+                const ssize_t sent = send(sock, &req, req.nlh.nlmsg_len, 0);
+                if (sent != static_cast<ssize_t>(req.nlh.nlmsg_len))
+                {
+                    lg2::error(
+                        "Failed to send netlink message for RTM_DELADDR");
+                    close(sock);
+                    return;
+                }
+
+                std::array<char, 4096> resp;
+                ssize_t len = recv(sock, resp.data(), resp.size(), 0);
+                close(sock);
+
+                if (len < 0)
+                {
+                    lg2::error(
+                        "recv failed on netlink socket for ifidx {NET_IFIDX}: {ERROR}",
+                        "NET_IFIDX", ifidx, "ERROR", strerror(errno));
+                    return;
+                }
+
+                if (static_cast<size_t>(len) >= NLMSG_HDRLEN + sizeof(nlmsgerr))
+                {
+                    const nlmsghdr* hdr =
+                        reinterpret_cast<const nlmsghdr*>(resp.data());
+                    if (hdr->nlmsg_type == NLMSG_ERROR)
+                    {
+                        const nlmsgerr* err =
+                            reinterpret_cast<const nlmsgerr*>(NLMSG_DATA(hdr));
+                        if (err->error != 0)
+                        {
+                            lg2::error(
+                                "Failed to delete link-local IP on ifidx {NET_IFIDX}: {ERROR}",
+                                "NET_IFIDX", ifidx, "ERROR",
+                                strerror(-err->error));
+                            return;
+                        }
+                    }
+                }
+                success = true;
+            }
+        },
+        ip.getAddr());
+
+    return success;
 }
 
 } // namespace phosphor::network::system

@@ -69,7 +69,8 @@ class Bond : public BondObj
                  std::variant<bool, std::string,
                               std::vector<std::optional<std::string>>, uint8_t,
                               uint32_t>>
-            map);
+            map,
+        const std::string& primaryName, EthernetInterface* primary);
 
     inline const auto& getObjPath() const
     {
@@ -78,7 +79,21 @@ class Bond : public BondObj
 
     void updateMACAddress(std::string);
 
+  protected:
+    virtual std::string readPrimary();
+
   private:
+    struct ReverseMigration
+    {
+        std::string primaryName;
+        EthernetInterface* destination;
+    };
+
+    ReverseMigration reverseMigration();
+    void writeBondConfiguration(bool isActive,
+                                const std::string& primaryName,
+                                EthernetInterface* primary);
+
     /** @brief Parent Object. */
     EthernetInterface& eth;
 
