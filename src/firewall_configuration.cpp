@@ -628,6 +628,20 @@ int16_t Configuration::addRuleDetailSteps(
             return -1;
         } // else if
     }
+    else if (IPver == FirewallIface::IP::IPV4)
+    {
+        if (customIPv4rules >= MAX_RULE_NUM)
+        {
+            return -1;
+        }
+    }
+    else if (IPver == FirewallIface::IP::IPV6)
+    {
+        if (customIPv6rules >= MAX_RULE_NUM)
+        {
+            return -1;
+        }
+    }
     else if (customIPv4rules >= MAX_RULE_NUM || customIPv6rules >= MAX_RULE_NUM)
     {
         return -1;
