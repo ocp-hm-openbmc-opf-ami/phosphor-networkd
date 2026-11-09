@@ -799,6 +799,35 @@ std::tuple<bool, ObjectPath> EthernetInterface::createStaticIP(
             addrs.emplace(*ifaddr, std::make_unique<IPAddress>(
                                        bus, std::string_view(objPath), *this,
                                        *ifaddr, IP::AddressOrigin::Static, 0)));
+#if NSUPDATE_SUPPORT
+
+        if (manager.get().initCompleted)
+        {
+            bool canSendHost = false;
+            if (protType == IP::Protocol::IPv6 && dhcp6Conf.has_value())
+            {
+                canSendHost = dhcp6Conf->sendHostNameEnabled();
+            }
+            else if (protType == IP::Protocol::IPv4 && dhcp4Conf.has_value())
+            {
+                canSendHost = dhcp4Conf->sendHostNameEnabled();
+            }
+
+            if (canSendHost)
+            {
+                const char* protoName =
+                    protType == IP::Protocol::IPv4 ? "IPv4" : "IPv6";
+                lg2::info("Registering hostname for static {PROTO} address on {NET_INTF}",
+                          "PROTO", protoName, "NET_INTF", interfaceName());
+                manager.get().addReloadPostHook([this]() {
+                    manager.get().getDNSConf().addInterfaceConf(
+                        interfaceName());
+                    manager.get().getDNSConf().toRegister();
+                });
+            }
+        }
+#endif
+
     }
     else
     {
@@ -807,6 +836,22 @@ std::tuple<bool, ObjectPath> EthernetInterface::createStaticIP(
             return std::make_tuple(false, it->second->getObjPath());
         }
         it->second->IPIfaces::origin(IP::AddressOrigin::Static);
+    }
+
+    if (protType == IP::Protocol::IPv6 && !dhcp6())
+    {
+        manager.get().addReloadPostHook([this, targetSubnet = *ifaddr]() {
+            for (auto it = addrs.begin(); it != addrs.end(); ++it)
+            {
+                if (it->second->type() == IP::Protocol::IPv6 &&
+                    it->second->origin() == IP::AddressOrigin::SLAAC &&
+                    targetSubnet.contains(it->first.getAddr()))
+                {
+                    it->second->deleteAddrInterface();
+                    break;
+                }
+            }
+        });
     }
 
     return std::make_tuple(true, it->second->getObjPath());
