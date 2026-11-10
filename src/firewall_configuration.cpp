@@ -18,9 +18,13 @@
 #include <phosphor-logging/lg2.hpp>
 #include <xyz/openbmc_project/Common/error.hpp>
 
+#include <algorithm>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 
 namespace phosphor
 {
@@ -30,6 +34,43 @@ using namespace phosphor::network;
 using namespace phosphor::logging;
 namespace firewall
 {
+
+std::string Configuration::toUTC(const std::string& timeString)
+{
+    if (timeString.empty())
+    {
+        return {};
+    }
+
+    std::string normalized = timeString;
+    std::replace(normalized.begin(), normalized.end(), 'T', ' ');
+
+    std::tm tm{};
+    tm.tm_isdst = -1; // Let mktime resolve DST using the current timezone
+    std::istringstream stream(normalized);
+    stream >> std::get_time(&tm, "%Y-%m-%d %H:%M:%S");
+    if (stream.fail())
+    {
+        return timeString;
+    }
+
+    ::tzset(); // Pick up runtime timezone changes before converting
+    const auto epochTime = std::mktime(&tm);
+    if (epochTime == -1)
+    {
+        return timeString;
+    }
+
+    std::tm utc{};
+    if (::gmtime_r(&epochTime, &utc) == nullptr)
+    {
+        return timeString;
+    }
+
+    std::ostringstream output;
+    output << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S");
+    return output.str();
+}
 
 Configuration::Configuration(sdbusplus::bus_t& bus, stdplus::const_zstring path,
                              Manager& parent) :
@@ -247,10 +288,13 @@ int16_t Configuration::delRule(
     if ((control & (uint8_t)ControlBit::TIMEOUT) ==
         (uint8_t)ControlBit::TIMEOUT)
     {
-        if (!startTime.empty())
-            params += " -m time --datestart " + startTime;
-        if (!stopTime.empty())
-            params += " -m time --datestop " + stopTime;
+        const auto utcStartTime = Configuration::toUTC(startTime);
+        const auto utcStopTime = Configuration::toUTC(stopTime);
+
+        if (!utcStartTime.empty())
+            params += " -m time --datestart " + utcStartTime;
+        if (!utcStopTime.empty())
+            params += " -m time --datestop " + utcStopTime;
     } // if
 
     if ((control & (uint8_t)ControlBit::IP) != (uint8_t)ControlBit::IP &&
@@ -735,10 +779,13 @@ int16_t Configuration::addRuleDetailSteps(
         {
             return -1;
         }
-        if (!startTime.empty())
-            params += " -m time --datestart " + startTime;
-        if (!stopTime.empty())
-            params += " -m time --datestop " + stopTime;
+
+        const auto utcStartTime = Configuration::toUTC(startTime);
+        const auto utcStopTime = Configuration::toUTC(stopTime);
+        if (!utcStartTime.empty())
+            params += " -m time --datestart " + utcStartTime;
+        if (!utcStopTime.empty())
+            params += " -m time --datestop " + utcStopTime;
     } // if
 
     if ((control & (uint8_t)ControlBit::IP) != (uint8_t)ControlBit::IP &&

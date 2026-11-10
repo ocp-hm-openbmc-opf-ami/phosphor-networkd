@@ -143,6 +143,8 @@ class Configuration : Iface
     int16_t reorderRules(IP ip,
                          std::vector<IPTableElementTuple> rules) override;
 
+    static std::string toUTC(const std::string& timeString);
+
     int16_t addRuleDetailSteps(
         FirewallIface::Target target, uint8_t control,
         FirewallIface::Protocol protocol, std::string startIPAddress,
