@@ -8,6 +8,10 @@ project(
     'cpp_std=c++20',
   ])
 
+if (get_option('ami-rep').enabled())
+  add_project_arguments('-DAMI_REP_MACRO=1', language: 'cpp')
+endif
+
 default_busname = 'xyz.openbmc_project.Network'
 static_ntp_server = 'in.pool.ntp.org'
 
@@ -29,6 +33,7 @@ conf_data.set10('AMI_IP_ADVANCED_ROUTING_SUPPORT', get_option('enable-advanced-r
 conf_data.set10('NCSI_FLOW_CONTROL', get_option('ncsi-flow-control'))
 conf_data.set10('NCSI_KEEP_PHY_LINK_UP', get_option('ncsi-keep-phy-link-up'))
 conf_data.set10('AMI_NCSI_SUPPORT', get_option('enable-ncsi'))
+conf_data.set('NETWORK_DELAYED_RELOAD_TIMEOUT', get_option('network-delayed-reload-timeout'))
 conf_data.set_quoted('DEFAULT_NCSI_INTERFACE', get_option('default-ncsi-interface'))
 if (get_option('enable-system-firewall'))
   conf_data.set10('SYSTEM_FIREWALL_SUPPORT', get_option('enable-system-firewall'))
@@ -39,8 +44,10 @@ if (get_option('disable-ping-support'))
 endif
 
 conf_data.set10('ENABLE_BOND_SUPPORT', get_option('enable-bond-feature'))
+conf_data.set_quoted('DEFAULT_BOND_ACTIVE_SLAVE', get_option('default-bond-active-slave'))
 conf_data.set10('PHY_CONFIGURATION_SUPPORT', get_option('enable-phy-configuration'))
 conf_data.set10('NSUPDATE_SUPPORT', get_option('enable-nsupdate-feature'))
+conf_data.set('NSUPDATE_PROTOCOL', get_option('default-nsupdate-protocol'))
 conf_data.set10('TSIG_SUPPORT', get_option('enable-tsig-feature'))
 conf_data.set10('AVAHI_SUPPORT', get_option('enable-avahi-support'))
 conf_data.set10('AMI_NCSI_MANUAL_DETECTION', get_option('ncsi-manual-detect'))
@@ -166,6 +173,18 @@ configure_file(
   install: true,
   install_dir: dependency('systemd').get_variable(
     pkgconfig: 'systemdsystemunitdir'))
+
+if (get_option('enable-bond-feature') and get_option('default-bond-active-slave') != '' )
+  configure_file(
+    input: 'xyz.openbmc_project.DefaultBond.service.in',
+    output: 'xyz.openbmc_project.DefaultBond.service',
+    configuration: {
+      'DEFAULT_BOND_ACTIVE_SLAVE': get_option('default-bond-active-slave'),
+    },
+    install: true,
+    install_dir: dependency('systemd').get_variable(
+      pkgconfig: 'systemdsystemunitdir'))
+endif
 
 if not get_option('tests').disabled()
   subdir('test')

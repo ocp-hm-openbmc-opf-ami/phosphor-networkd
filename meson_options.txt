@@ -23,8 +23,14 @@ option('enable-system-firewall', type: 'boolean', description: 'Enable system fi
 option('disable-ping-support', type: 'boolean', description: 'Disable Ping Feature')
 option('enable-phy-configuration', type: 'boolean', description: 'Enable phy configuration feature or not')
 option('enable-bond-feature', type: 'boolean', description: 'Enable bond feature or not')
+option('default-bond-active-slave', type: 'string', description: 'Default active slave interface for auto-created bond')
 option('enable-nsupdate-feature', type: 'boolean', description: 'Enable nsupdate feature or not')
+option('default-nsupdate-protocol', type: 'combo', choices: ['tcp', 'udp', 'auto'],
+       value: 'auto', description: 'Default protocol for nsupdate')
 option('enable-tsig-feature', type: 'boolean', description: 'Enable TSIG feature or not')
 option('enable-avahi-support', type: 'boolean', description: 'Enable avahi support or not')
 option('ncsi-manual-detect', type: 'boolean', description: 'Enable NCSI Manual Detection Feature or not')
 option('enable-doh-support', type: 'boolean', description: 'Enable doh support or not')
+# AMI_REP_MACRO
+option('ami-rep', type: 'feature', value: 'enabled', description: 'Enable rep is support or not')
+option('network-delayed-reload-timeout', type: 'integer', min: 1, value: 3, description: 'wait for network reload after command is received')

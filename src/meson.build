@@ -59,6 +59,14 @@ conf_header = configure_file(
   output: 'config.h',
   configuration: conf_data)
 
+configure_file(
+  input: 'config.sh.in',
+  output: 'net_config.sh',
+  configuration: conf_data,
+  install: true,
+  install_dir: get_option('sysconfdir') / 'interface'
+)
+
 if (conf_data.get('ENABLE_BOND_SUPPORT') == true)
   networkd_lib = static_library(
     'networkd',
