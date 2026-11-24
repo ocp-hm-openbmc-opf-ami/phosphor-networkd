@@ -11,14 +11,17 @@
 #include <arpa/inet.h>
 #include <fmt/compile.h>
 #include <fmt/format.h>
+#include <ifaddrs.h>
 #include <sys/stat.h>
 
 #include <phosphor-logging/elog-errors.hpp>
 #include <phosphor-logging/lg2.hpp>
 #include <xyz/openbmc_project/Common/error.hpp>
 
+#include <cerrno>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <sstream>
 
 namespace phosphor
@@ -298,16 +301,7 @@ void Configuration::registerSignal(sdbusplus::bus_t& bus)
                                 sdbusplus::common::xyz::openbmc_project::state::
                                     BMC::BMCState::Ready)
                             {
-                                // Reload Configuration for HOSTNAME chagend
-                                // during BOOT If not, DDNS may not work
-                                manager.get().addReloadPreHook([&]() {
-                                    // Wait for the information of interface
-                                    // ready Since reloadConfig is async
-                                    std::this_thread::sleep_for(
-                                        std::chrono::seconds(5));
-                                    toRegister();
-                                });
-                                manager.get().reloadConfigs();
+                                toRegister();
                                 if (!std::filesystem::exists(
                                         DEFAULT_HOSTNAME_PATH))
                                 {
@@ -518,19 +512,6 @@ int16_t Configuration::toDeregister()
             continue;
         }
 
-        if (!globalNsupdateDisabled && !hostNameDisabled &&
-            iface != manager.get().interfaces.end())
-        {
-            bool dhcp4SendHost = iface->second->dhcp4Conf.has_value() &&
-                                  iface->second->dhcp4Conf->sendHostNameEnabled();
-            bool dhcp6SendHost = iface->second->dhcp6Conf.has_value() &&
-                                  iface->second->dhcp6Conf->sendHostNameEnabled();
-            if (!dhcp4SendHost && !dhcp6SendHost)
-            {
-                continue;
-            }
-        }
-
         std::vector<std::string> dnsServers;
         std::vector<std::string> IPs;
         std::vector<std::string> domainNameList;
@@ -605,7 +586,6 @@ int16_t Configuration::toDeregister()
         {
             std::lock_guard<std::mutex> lock(dnsMutex);
             auto task = [iName, tsig]() {
-                std::this_thread::sleep_for(std::chrono::seconds(5));
                 lg2::info("deregister: Running nsupdate for {IFACE}", "IFACE",
                           iName);
                 execute("/usr/bin/nsupdate.sh", "nsupdate.sh", "deregister",
@@ -614,16 +594,65 @@ int16_t Configuration::toDeregister()
             pushNsupdateTaskUnique(dnsWorkq, "deregister:" + iName, task);
         }
     }
-
     dnsCondVar.notify_one();
     return 0;
+}
+
+bool Configuration::getIfAddr(InterfaceAddresses& addresses)
+{
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) == -1)
+    {
+        lg2::error("getifaddrs failed: {ERRNO}", "ERRNO", errno);
+        return false;
+    }
+    const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> owner(list, freeifaddrs);
+    addresses.clear();
+    for (auto* entry = owner.get(); entry; entry = entry->ifa_next)
+    {
+        if (!entry->ifa_addr || !entry->ifa_name)
+        {
+            continue;
+        }
+        const auto family = entry->ifa_addr->sa_family;
+        const void* src;
+        if (family == AF_INET)
+        {
+            src = &reinterpret_cast<const sockaddr_in*>(entry->ifa_addr)->sin_addr;
+        }
+        else if (family == AF_INET6)
+        {
+            const auto& addr = reinterpret_cast<const sockaddr_in6*>(entry->ifa_addr)->sin6_addr;
+            if (IN6_IS_ADDR_LINKLOCAL(&addr))
+            {
+                continue;
+            }
+            src = &addr;
+        }
+        else
+        {
+            continue;
+        }
+        char ip[INET6_ADDRSTRLEN];
+        if (!inet_ntop(family, src, ip, sizeof(ip)))
+        {
+            lg2::error("inet_ntop failed for {IFACE}: {ERRNO}", "IFACE",
+                       entry->ifa_name, "ERRNO", errno);
+            return false;
+        }
+        addresses[entry->ifa_name].emplace(ip);
+    }
+    return true;
 }
 
 int16_t Configuration::toRegister()
 {
     std::ofstream ofs;
-    int ret = 0;
-    std::string info;
+    InterfaceAddresses addresses;
+    if (!getIfAddr(addresses))
+    {
+        return -1;
+    }
 
     if (!sendNsupdateEnabled() && !NsupdateEnabledChanged)
     {
@@ -732,19 +761,9 @@ int16_t Configuration::toRegister()
 
             for (auto& dns : dnsServers)
             {
-                for (auto& addr : iface->second->addrs)
+                for (const auto& ip : addresses[iName])
                 {
-                    std::string ip = stdplus::toStr(addr.first);
-                    bool ipv6 =
-                        ip.find(":") == std::string::npos ? false : true;
-                    auto index = ip.find_first_of("/");
-                    ip.assign(ip.begin(), ip.begin() + index);
-                    if (ipv6)
-                    {
-                        in6_addr tmp = stdplus::fromStr<stdplus::In6Addr>(ip);
-                        if (IN6_IS_ADDR_LINKLOCAL((in6_addr*)&tmp))
-                            continue;
-                    }
+                    const bool ipv6 = ip.find(':') != std::string::npos;
 
                     ofs.open(
                         fmt::format("{}-add-{}-{}", NSUPDATE_TMP_FILE, iName, i)
@@ -791,7 +810,7 @@ int16_t Configuration::toRegister()
 
     }
 
-    writeConfigurationFile();
+    writeConfigurationFile(addresses);
     dnsCondVar.notify_one();
     return 0;
 }
@@ -1316,6 +1335,15 @@ bool Configuration::useMDNS(bool value)
 
 void Configuration::writeConfigurationFile()
 {
+    InterfaceAddresses addresses;
+    if (getIfAddr(addresses))
+    {
+        writeConfigurationFile(addresses);
+    }
+}
+
+void Configuration::writeConfigurationFile(const InterfaceAddresses& addresses)
+{
     if (!fs::exists(DNS_CONF_DIR))
         return;
 
@@ -1389,20 +1417,12 @@ void Configuration::writeConfigurationFile()
             {
                 ifConf["DNS"].emplace_back(vv);
             }
-            for (auto& addr : iface->second->addrs)
+            if (auto ips = addresses.find(interface); ips != addresses.end())
             {
-                std::string ip = stdplus::toStr(addr.first);
-                bool ipv6 = ip.find(":") == std::string::npos ? false : true;
-                auto index = ip.find_first_of("/");
-                ip.assign(ip.begin(), ip.begin() + index);
-                if (ipv6)
+                for (const auto& ip : ips->second)
                 {
-                    in6_addr tmp = stdplus::fromStr<stdplus::In6Addr>(ip);
-                    if (IN6_IS_ADDR_LINKLOCAL((in6_addr*)&tmp))
-                        continue;
+                    ifConf["IP"].emplace_back(ip);
                 }
-
-                ifConf["IP"].emplace_back(ip);
             }
 
             ii["Linked"].emplace_back(interface);
@@ -1645,11 +1665,14 @@ bool Configuration::sendNsupdateEnabled(bool value)
         return value;
     }
 
-    ddnsIface::sendNsupdateEnabled(value);
     if (!value)
     {
-	lg2::info("SendNsupdate disabled; preserving existing DNS records");
+        lg2::info("SendNsupdate disabled; preserving existing DNS records");
+        NsupdateEnabledChanged = true;
+        toDeregister();
+        NsupdateEnabledChanged = false;
     }
+    ddnsIface::sendNsupdateEnabled(value);
     writeConfigurationFile();
     return value;
 }

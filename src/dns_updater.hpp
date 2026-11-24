@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -250,6 +251,9 @@ class Configuration : Iface
     
   protected:
     void writeConfigurationFile();
+    using InterfaceAddresses = std::map<std::string, std::set<std::string>>;
+    static bool getIfAddr(InterfaceAddresses& addresses);
+    void writeConfigurationFile(const InterfaceAddresses& addresses);
     int16_t updateDNSInfo(bool bakupInfo);
     std::string getRevIPv4(std::string ipv4);
     std::string getRevIPv6(std::string ipv6);
