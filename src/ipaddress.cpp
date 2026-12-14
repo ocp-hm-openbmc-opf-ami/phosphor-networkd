@@ -134,11 +134,16 @@ IP::AddressOrigin IPAddress::origin(IP::AddressOrigin /*origin*/)
 
 void IPAddress::deleteAddrInterface(std::unique_ptr<IPAddress>* keepAlive)
 {
-    if (origin() != IP::AddressOrigin::Static)
+    const auto addr = address();
+    const auto proto = type();
+    const auto addrOrigin = origin();
+    const auto pfx = prefixLength();
+
+    if (addrOrigin != IP::AddressOrigin::Static)
     {
         lg2::error("Tried to delete a non-static address {NET_IP} prefix "
                    "{NET_PFX} interface {NET_INTF}",
-                   "NET_IP", address(), "NET_PFX", prefixLength(), "NET_INTF",
+                   "NET_IP", addr, "NET_PFX", pfx, "NET_INTF", 
                    parent.get().interfaceName());
     }
 

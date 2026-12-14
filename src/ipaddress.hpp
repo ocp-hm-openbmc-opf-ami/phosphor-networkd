@@ -8,6 +8,7 @@
 #include <xyz/openbmc_project/Network/IP/server.hpp>
 #include <xyz/openbmc_project/Object/Delete/server.hpp>
 
+#include <memory>
 #include <string_view>
 
 namespace phosphor

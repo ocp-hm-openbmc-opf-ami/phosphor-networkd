@@ -1135,6 +1135,28 @@ void Manager::setConfDir(const fs::path& dir)
 #endif
 }
 
+std::map<std::string, std::shared_ptr<EthernetInterface>> interfaceMap;
+ManagerObjectMap Manager::getObjects(std::string interfaceName)
+{
+    auto it = interfaces.find(interfaceName);
+    if (it != interfaces.end())
+    {
+        if (interfaceName.find('.') != std::string::npos)
+        {
+            std::replace(interfaceName.begin(), interfaceName.end(), '.', '_');
+        }
+        return it->second->getFilteredObject(interfaceName);
+    }
+
+    auto hostIt = hostIntfs.find(interfaceName);
+    if (hostIt != hostIntfs.end())
+    {
+        return hostIt->second->getFilteredObject(interfaceName);
+    }
+
+    return ManagerObjectMap{};
+}
+
 #if ENABLE_BOND_SUPPORT
 ObjectPath Manager::bond(std::string activeSlave, uint8_t miiMonitor)
 {
