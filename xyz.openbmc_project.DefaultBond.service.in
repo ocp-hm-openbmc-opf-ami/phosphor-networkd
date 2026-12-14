@@ -1,0 +1,11 @@
+[Unit]
+Description=Phosphor Default Bond Service
+After=systemd-networkd.service xyz.openbmc_project.Network.service
+[Service]
+Type=oneshot
+Restart=no
+ExecCondition=/bin/sh -c '( . /etc/interface/net_config.sh; [ -n "$DEFAULT_BOND_ACTIVE_SLAVE" ] && [ -z "$(ls -A /etc/systemd/network/)" ] ) && true || false'
+ExecStart=/bin/sh -c 'exec busctl call xyz.openbmc_project.Network /xyz/openbmc_project/network xyz.openbmc_project.Network.Bond.Create Bond sy @DEFAULT_BOND_ACTIVE_SLAVE@ 100'
+
+[Install]
+WantedBy=multi-user.target

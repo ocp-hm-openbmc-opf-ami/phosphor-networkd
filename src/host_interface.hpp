@@ -21,9 +21,13 @@
 #include <xyz/openbmc_project/Network/IP/server.hpp>
 #include <xyz/openbmc_project/Network/MACAddress/server.hpp>
 
+#include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
+#include <variant>
+#include <vector>
 
 namespace phosphor
 {
@@ -157,6 +161,20 @@ class HostInterface : public hostIfaces
     uint64_t gratuitousARPInterval(uint64_t interval) override;
 
     using MacAddressIntf::macAddress;
+
+    using ManagerObjectMap = std::map<
+        sdbusplus::message::object_path,
+        std::map<
+            std::string,
+            std::map<std::string,
+                     std::variant<
+                         std::string, bool, uint8_t, uint16_t, uint32_t,
+                         uint64_t, int64_t, double, std::vector<std::string>,
+                         std::tuple<bool, std::string>,
+                         std::vector<std::tuple<std::string, bool, bool,
+                                                std::string>>>>>>;
+
+    ManagerObjectMap getFilteredObject(const std::string& interfaceName);
 
   private:
     static constexpr const char HOST_INTERFACE_CONF_DIR[] = "/etc/interface";

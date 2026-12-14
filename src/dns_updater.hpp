@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -59,6 +60,17 @@ using dohIface = sdbusplus::xyz::openbmc_project::Network::server::Doh;
 using Iface = sdbusplus::server::object_t<ddnsIface, dohIface>;
 using IfacesRegisterStatus =
     std::vector<std::tuple<std::string, bool, bool, bool, ddnsIface::Method>>;
+
+struct NsupdateTask
+{
+    std::string key;
+    std::function<void()> task;
+
+    bool operator==(const NsupdateTask& other) const
+    {
+        return key == other.key;
+    }
+};
 
 enum class DNS_PROGESS
 {
@@ -192,6 +204,10 @@ class Configuration : Iface
     /** Set value of useMDNS */
     bool useMDNS(bool value) override;
 
+    ddnsIface::TransportProtocol nsupdateProtocol(ddnsIface::TransportProtocol value) override;
+
+    ddnsIface::TransportProtocol nsupdateProtocol() const override;
+
     std::tuple<bool, std::string> hostConf(
         std::tuple<bool, std::string> value) override;
 
@@ -212,7 +228,7 @@ class Configuration : Iface
 
     void sendHostEnabled(const std::string& iface);
 
-    std::queue<std::function<void()>> dnsWorkq;
+    std::queue<NsupdateTask> dnsWorkq;
     std::condition_variable dnsCondVar;
 
     std::vector<std::string> getDomainName(std::string interface);
@@ -235,6 +251,9 @@ class Configuration : Iface
     
   protected:
     void writeConfigurationFile();
+    using InterfaceAddresses = std::map<std::string, std::set<std::string>>;
+    static bool getIfAddr(InterfaceAddresses& addresses);
+    void writeConfigurationFile(const InterfaceAddresses& addresses);
     int16_t updateDNSInfo(bool bakupInfo);
     std::string getRevIPv4(std::string ipv4);
     std::string getRevIPv6(std::string ipv6);

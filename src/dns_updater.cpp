@@ -11,14 +11,18 @@
 #include <arpa/inet.h>
 #include <fmt/compile.h>
 #include <fmt/format.h>
+#include <ifaddrs.h>
 #include <sys/stat.h>
 
 #include <phosphor-logging/elog-errors.hpp>
 #include <phosphor-logging/lg2.hpp>
 #include <xyz/openbmc_project/Common/error.hpp>
 
+#include <cerrno>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
+#include <sstream>
 
 namespace phosphor
 {
@@ -97,6 +101,8 @@ constexpr auto GET = "Get";
 constexpr auto DNS_CONF_DIR = "/etc/dns.d";
 constexpr auto DNS_CONF = "/etc/dns.d/dns.conf";
 constexpr auto DNS_CONF_BAK = "/etc/dns.d/dns.conf.bak";
+constexpr auto NET_CONFIG_PATH = "/etc/interface/net_config.sh";
+constexpr auto NSUPDATE_PROTOCOL_PREFIX = "NSUPDATE_PROTOCOL=";
 constexpr auto TTL = "86400";
 constexpr auto DELAYED_SEC = 3;
 constexpr size_t serverMaxNum = 3;
@@ -295,16 +301,7 @@ void Configuration::registerSignal(sdbusplus::bus_t& bus)
                                 sdbusplus::common::xyz::openbmc_project::state::
                                     BMC::BMCState::Ready)
                             {
-                                // Reload Configuration for HOSTNAME chagend
-                                // during BOOT If not, DDNS may not work
-                                manager.get().addReloadPreHook([&]() {
-                                    // Wait for the information of interface
-                                    // ready Since reloadConfig is async
-                                    std::this_thread::sleep_for(
-                                        std::chrono::seconds(5));
-                                    toRegister();
-                                });
-                                manager.get().reloadConfigs();
+                                toRegister();
                                 if (!std::filesystem::exists(
                                         DEFAULT_HOSTNAME_PATH))
                                 {
@@ -353,21 +350,71 @@ int16_t Configuration::doNsupdate()
     return 0;
 }
 
+template <typename T>
+void pushUniqueToBack(std::queue<T>& q, const T& value)
+{
+    std::queue<T> tmp;
+
+    while (!q.empty())
+    {
+        const auto current = q.front();
+        q.pop();
+
+        if (!(current == value))
+        {
+            tmp.push(current);
+        }
+    }
+
+    while (!tmp.empty())
+    {
+        q.push(tmp.front());
+        tmp.pop();
+    }
+
+    q.push(value);
+}
+
+void pushNsupdateTaskUnique(std::queue<NsupdateTask>& q, const std::string& key,
+                            std::function<void()> task)
+{
+    std::queue<NsupdateTask> tmp;
+
+    while (!q.empty())
+    {
+        const auto current = q.front();
+        q.pop();
+
+        if (current.key != key)
+        {
+            tmp.push(current);
+        }
+    }
+
+    while (!tmp.empty())
+    {
+        q.push(tmp.front());
+        tmp.pop();
+    }
+
+    q.push(NsupdateTask{key, std::move(task)});
+}
+
 void Configuration::dnsWorkerFunc()
 {
     while (true)
     {
-        std::queue<std::function<void()>> workq;
+        std::queue<NsupdateTask> workq;
         {
             std::unique_lock<std::mutex> lock(dnsMutex);
             dnsCondVar.wait(lock, [this]() { return !dnsWorkq.empty(); });
             std::swap(workq, dnsWorkq);
-        }  
+        }
         ddnsIface::setInProgress(true);
-        while (!workq.empty()) 
+        while (!workq.empty())
         {
-            workq.front()();
-            workq.pop(); 
+            workq.front().task();
+            workq.pop();
         }
 
         ddnsIface::setInProgress(false);
@@ -432,17 +479,16 @@ int16_t Configuration::toDeregister()
             lg2::info("Interface not found: {INAME}\n", "INAME", iName);
         }
 
-        for (int i = 1; true; i++)
+        const auto delPrefix = fmt::format("nsupdate_tmp-del-{}", iName);
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(
+                 std::filesystem::path(NSUPDATE_TMP_FILE).parent_path(), ec))
         {
-            std::filesystem::path delFile(
-                fmt::format("{}-del-{}-{}", NSUPDATE_TMP_FILE, iName, i)
-                    .c_str());
-            if (!std::filesystem::exists(delFile))
+            const auto filename = entry.path().filename().string();
+            if (filename.find(delPrefix) != std::string::npos)
             {
-                break;
+                std::filesystem::remove(entry.path(), ec);
             }
-            std::error_code ec;
-            std::filesystem::remove(delFile, ec);
         }
 
         if (method == Method::Deregister || doNsupdate == false)
@@ -464,19 +510,6 @@ int16_t Configuration::toDeregister()
         if (globalNsupdateDisabled && !hostNameDisabled)
         {
             continue;
-        }
-
-        if (!globalNsupdateDisabled && !hostNameDisabled &&
-            iface != manager.get().interfaces.end())
-        {
-            bool dhcp4SendHost = iface->second->dhcp4Conf.has_value() &&
-                                  iface->second->dhcp4Conf->sendHostNameEnabled();
-            bool dhcp6SendHost = iface->second->dhcp6Conf.has_value() &&
-                                  iface->second->dhcp6Conf->sendHostNameEnabled();
-            if (!dhcp4SendHost && !dhcp6SendHost)
-            {
-                continue;
-            }
         }
 
         std::vector<std::string> dnsServers;
@@ -552,39 +585,74 @@ int16_t Configuration::toDeregister()
 
         {
             std::lock_guard<std::mutex> lock(dnsMutex);
-            dnsWorkq.push([iName, tsig]() {
-                std::this_thread::sleep_for(std::chrono::seconds(5));
-                if (tsig)
-                {
-                    execute("/usr/bin/nsupdate.sh", "nsupdate.sh", "deregister",
-                            iName.c_str());
-                }
-                else
-                {
-                    for (int idx = 1; true; idx++)
-                    {
-                        auto tmpFile = fmt::format("{}-del-{}-{}",
-                                                   NSUPDATE_TMP_FILE, iName, idx);
-                        if (!std::filesystem::exists(tmpFile))
-                            break;
-                        lg2::info("Running nsupdate for {FILE}", "FILE", tmpFile);
-                        execute("/usr/bin/nsupdate", "nsupdate", tmpFile.c_str());
-                    }
-                }
-                execute("/usr/bin/resolvectl", "resolvectl", "flush-caches");
-            });
+            auto task = [iName, tsig]() {
+                lg2::info("deregister: Running nsupdate for {IFACE}", "IFACE",
+                          iName);
+                execute("/usr/bin/nsupdate.sh", "nsupdate.sh", "deregister",
+                        iName.c_str());
+            };
+            pushNsupdateTaskUnique(dnsWorkq, "deregister:" + iName, task);
         }
     }
-
     dnsCondVar.notify_one();
     return 0;
+}
+
+bool Configuration::getIfAddr(InterfaceAddresses& addresses)
+{
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) == -1)
+    {
+        lg2::error("getifaddrs failed: {ERRNO}", "ERRNO", errno);
+        return false;
+    }
+    const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> owner(list, freeifaddrs);
+    addresses.clear();
+    for (auto* entry = owner.get(); entry; entry = entry->ifa_next)
+    {
+        if (!entry->ifa_addr || !entry->ifa_name)
+        {
+            continue;
+        }
+        const auto family = entry->ifa_addr->sa_family;
+        const void* src;
+        if (family == AF_INET)
+        {
+            src = &reinterpret_cast<const sockaddr_in*>(entry->ifa_addr)->sin_addr;
+        }
+        else if (family == AF_INET6)
+        {
+            const auto& addr = reinterpret_cast<const sockaddr_in6*>(entry->ifa_addr)->sin6_addr;
+            if (IN6_IS_ADDR_LINKLOCAL(&addr))
+            {
+                continue;
+            }
+            src = &addr;
+        }
+        else
+        {
+            continue;
+        }
+        char ip[INET6_ADDRSTRLEN];
+        if (!inet_ntop(family, src, ip, sizeof(ip)))
+        {
+            lg2::error("inet_ntop failed for {IFACE}: {ERRNO}", "IFACE",
+                       entry->ifa_name, "ERRNO", errno);
+            return false;
+        }
+        addresses[entry->ifa_name].emplace(ip);
+    }
+    return true;
 }
 
 int16_t Configuration::toRegister()
 {
     std::ofstream ofs;
-    int ret = 0;
-    std::string info;
+    InterfaceAddresses addresses;
+    if (!getIfAddr(addresses))
+    {
+        return -1;
+    }
 
     if (!sendNsupdateEnabled() && !NsupdateEnabledChanged)
     {
@@ -610,17 +678,16 @@ int16_t Configuration::toRegister()
             continue;
         } //
 
-        for (int i = 1; true; i++)
+        const auto addPrefix = fmt::format("nsupdate_tmp-add-{}", iName);
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(
+                 std::filesystem::path(NSUPDATE_TMP_FILE).parent_path(), ec))
         {
-            std::filesystem::path delFile(
-                fmt::format("{}-add-{}-{}", NSUPDATE_TMP_FILE, iName, i)
-                    .c_str());
-            if (!std::filesystem::exists(delFile))
+            const auto filename = entry.path().filename().string();
+            if (filename.find(addPrefix) != std::string::npos)
             {
-                break;
+                std::filesystem::remove(entry.path(), ec);
             }
-            std::error_code ec;
-            std::filesystem::remove(delFile, ec);
         }
 
         if (method != Method::Register || doNsupdate == false)
@@ -694,19 +761,9 @@ int16_t Configuration::toRegister()
 
             for (auto& dns : dnsServers)
             {
-                for (auto& addr : iface->second->addrs)
+                for (const auto& ip : addresses[iName])
                 {
-                    std::string ip = stdplus::toStr(addr.first);
-                    bool ipv6 =
-                        ip.find(":") == std::string::npos ? false : true;
-                    auto index = ip.find_first_of("/");
-                    ip.assign(ip.begin(), ip.begin() + index);
-                    if (ipv6)
-                    {
-                        in6_addr tmp = stdplus::fromStr<stdplus::In6Addr>(ip);
-                        if (IN6_IS_ADDR_LINKLOCAL((in6_addr*)&tmp))
-                            continue;
-                    }
+                    const bool ipv6 = ip.find(':') != std::string::npos;
 
                     ofs.open(
                         fmt::format("{}-add-{}-{}", NSUPDATE_TMP_FILE, iName, i)
@@ -740,43 +797,20 @@ int16_t Configuration::toRegister()
             }
         }
 
-        bool forceRegister = NsupdateEnabledChanged || hostNameJustEnabled ||
-                             globalNsupdateDisabled;
         {
             std::lock_guard<std::mutex> lock(dnsMutex);
-            dnsWorkq.push([iName, tsig, forceRegister]() {
-                if (tsig)
-                {
-                    if (forceRegister)
-                    {
-                        execute("/usr/bin/nsupdate.sh", "nsupdate.sh",
-                                "register", iName.c_str(), "force");
-                    }
-                    else
-                    {
-                        execute("/usr/bin/nsupdate.sh", "nsupdate.sh",
-                                "register", iName.c_str());
-                    }
-                }
-                else
-                {
-                    for (int idx = 1; true; idx++)
-                    {
-                        auto tmpFile = fmt::format("{}-add-{}-{}",
-                                                   NSUPDATE_TMP_FILE, iName, idx);
-                        if (!std::filesystem::exists(tmpFile))
-                            break;
-                        lg2::info("Running nsupdate for {FILE}", "FILE", tmpFile);
-                        execute("/usr/bin/nsupdate", "nsupdate", tmpFile.c_str());
-                    }
-                }
-                execute("/usr/bin/resolvectl", "resolvectl", "flush-caches");
-            });
+            auto task = [iName, tsig]() {
+                lg2::info("register: Running nsupdate for {IFACE}", "IFACE",
+                          iName);
+                execute("/usr/bin/nsupdate.sh", "nsupdate.sh", "register",
+                        iName.c_str());
+            };
+            pushNsupdateTaskUnique(dnsWorkq, "register:" + iName, task);
         }
 
     }
 
-    writeConfigurationFile();
+    writeConfigurationFile(addresses);
     dnsCondVar.notify_one();
     return 0;
 }
@@ -1301,6 +1335,15 @@ bool Configuration::useMDNS(bool value)
 
 void Configuration::writeConfigurationFile()
 {
+    InterfaceAddresses addresses;
+    if (getIfAddr(addresses))
+    {
+        writeConfigurationFile(addresses);
+    }
+}
+
+void Configuration::writeConfigurationFile(const InterfaceAddresses& addresses)
+{
     if (!fs::exists(DNS_CONF_DIR))
         return;
 
@@ -1374,20 +1417,12 @@ void Configuration::writeConfigurationFile()
             {
                 ifConf["DNS"].emplace_back(vv);
             }
-            for (auto& addr : iface->second->addrs)
+            if (auto ips = addresses.find(interface); ips != addresses.end())
             {
-                std::string ip = stdplus::toStr(addr.first);
-                bool ipv6 = ip.find(":") == std::string::npos ? false : true;
-                auto index = ip.find_first_of("/");
-                ip.assign(ip.begin(), ip.begin() + index);
-                if (ipv6)
+                for (const auto& ip : ips->second)
                 {
-                    in6_addr tmp = stdplus::fromStr<stdplus::In6Addr>(ip);
-                    if (IN6_IS_ADDR_LINKLOCAL((in6_addr*)&tmp))
-                        continue;
+                    ifConf["IP"].emplace_back(ip);
                 }
-
-                ifConf["IP"].emplace_back(ip);
             }
 
             ii["Linked"].emplace_back(interface);
@@ -1630,11 +1665,14 @@ bool Configuration::sendNsupdateEnabled(bool value)
         return value;
     }
 
-    ddnsIface::sendNsupdateEnabled(value);
     if (!value)
     {
-	lg2::info("SendNsupdate disabled; preserving existing DNS records");
+        lg2::info("SendNsupdate disabled; preserving existing DNS records");
+        NsupdateEnabledChanged = true;
+        toDeregister();
+        NsupdateEnabledChanged = false;
     }
+    ddnsIface::sendNsupdateEnabled(value);
     writeConfigurationFile();
     return value;
 }
@@ -1724,6 +1762,110 @@ int16_t Configuration::setServer(
     execute("/usr/bin/https-dns-proxy.sh", "https-dns-proxy.sh", "restart");
     return 0;
 }
+
+bool updateNsupdateProtocolInConfig(const std::string& protocol)
+{
+    std::ifstream in(NET_CONFIG_PATH);
+    if (!in.is_open())
+    {
+        lg2::error("Failed to open {FILE}", "FILE", NET_CONFIG_PATH);
+        return false;
+    }
+
+    std::ostringstream updated;
+    std::string line;
+    bool replaced = false;
+
+    while (std::getline(in, line))
+    {
+        if (line.rfind(NSUPDATE_PROTOCOL_PREFIX, 0) == 0)
+        {
+            updated << NSUPDATE_PROTOCOL_PREFIX << protocol << '\n';
+            replaced = true;
+            continue;
+        }
+        updated << line << '\n';
+    }
+    in.close();
+
+    if (!replaced)
+    {
+        updated << NSUPDATE_PROTOCOL_PREFIX << protocol << '\n';
+    }
+
+    std::ofstream out(NET_CONFIG_PATH, std::ios::out | std::ios::trunc);
+    if (!out.is_open())
+    {
+        lg2::error("Failed to write {FILE}", "FILE", NET_CONFIG_PATH);
+        return false;
+    }
+
+    out << updated.str();
+    return out.good();
+}
+
+ddnsIface::TransportProtocol
+    Configuration::nsupdateProtocol(ddnsIface::TransportProtocol value)
+{
+    if (value == nsupdateProtocol())
+    {
+        return value;
+    }
+
+    auto protocol = [](ddnsIface::TransportProtocol value) -> std::string {
+        switch (value)
+        {
+            case ddnsIface::TransportProtocol::TCP:
+                return "tcp";
+            case ddnsIface::TransportProtocol::UDP:
+                return "udp";
+        }
+        return "auto";
+    };
+
+    if (!updateNsupdateProtocolInConfig(protocol(value)))
+    {
+        lg2::error("Failed to update NSUPDATE_PROTOCOL in {FILE}", "FILE",
+                   NET_CONFIG_PATH);
+    }
+
+    ddnsIface::nsupdateProtocol(value);
+    return value;
+}
+
+ddnsIface::TransportProtocol Configuration::nsupdateProtocol() const
+{
+    std::ifstream in(NET_CONFIG_PATH);
+    if (!in.is_open())
+    {
+        lg2::warning(
+            "Failed to open {FILE} while reading NSUPDATE_PROTOCOL; using default auto",
+            "FILE", NET_CONFIG_PATH);
+        return ddnsIface::TransportProtocol::AUTO;
+    }
+
+    std::string line;
+    while (std::getline(in, line))
+    {
+        if (line.rfind(NSUPDATE_PROTOCOL_PREFIX, 0) == 0)
+        {
+            auto value =
+                line.substr(std::string(NSUPDATE_PROTOCOL_PREFIX).size());
+            if (value == "tcp")
+            {
+                return ddnsIface::TransportProtocol::TCP;
+            }
+            if (value == "udp")
+            {
+                return ddnsIface::TransportProtocol::UDP;
+            }
+            return ddnsIface::TransportProtocol::AUTO;
+        }
+    }
+
+    return ddnsIface::TransportProtocol::AUTO;
+}
+
 } // namespace dns
 } // namespace network
 } // namespace phosphor

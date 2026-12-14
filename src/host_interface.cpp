@@ -605,6 +605,71 @@ int HostInterface::_callback_get_nic_enabled(
     return 1;
 }
 
+HostInterface::ManagerObjectMap HostInterface::getFilteredObject(
+    const std::string& interfaceName)
+{
+    using IP = sdbusplus::xyz::openbmc_project::Network::server::IP;
+    using PropVariant =
+        std::variant<std::string, bool, uint8_t, uint16_t, uint32_t, uint64_t,
+                     int64_t, double, std::vector<std::string>,
+                     std::tuple<bool, std::string>,
+                     std::vector<std::tuple<std::string, bool, bool,
+                                            std::string>>>;
+
+    ManagerObjectMap result;
+    std::string basePath = "/xyz/openbmc_project/network/" + interfaceName;
+
+    // Root object: MACAddress, ARPControl, and EthernetInterface properties
+    std::map<std::string, std::map<std::string, PropVariant>> rootIfaceProps;
+
+    rootIfaceProps["xyz.openbmc_project.Network.MACAddress"]["MACAddress"] =
+        MacAddressIntf::macAddress();
+
+    auto& arpProps =
+        rootIfaceProps["xyz.openbmc_project.Network.ARPControl"];
+    arpProps["ARPResponse"] = ARPControlIface::arpResponse();
+    arpProps["GratuitousARP"] = ARPControlIface::gratuitousARP();
+    arpProps["GratuitousARPInterval"] =
+        ARPControlIface::gratuitousARPInterval();
+
+    auto& ethProps =
+        rootIfaceProps["xyz.openbmc_project.Network.EthernetInterface"];
+    ethProps["InterfaceName"] = intfName;
+    ethProps["DHCP4"] = dhcp4;
+    ethProps["DefaultGateway"] = defaultGateway;
+    ethProps["BackupGateway"] = backupGateway;
+    ethProps["BackupGatewayMACAddress"] = backupGatewayMACAddress;
+    ethProps["NICEnabled"] = nicEnabled;
+
+    result[sdbusplus::message::object_path(basePath)] = rootIfaceProps;
+
+    // IP address sub-objects
+    static const std::map<IP::AddressOrigin, std::string> originMap = {
+        {IP::AddressOrigin::Static,
+         "xyz.openbmc_project.Network.IP.AddressOrigin.Static"},
+        {IP::AddressOrigin::DHCP,
+         "xyz.openbmc_project.Network.IP.AddressOrigin.DHCP"},
+        {IP::AddressOrigin::LinkLocal,
+         "xyz.openbmc_project.Network.IP.AddressOrigin.LinkLocal"},
+        {IP::AddressOrigin::SLAAC,
+         "xyz.openbmc_project.Network.IP.AddressOrigin.SLAAC"}};
+
+    for (const auto& [subnet, addr] : addrs)
+    {
+        std::map<std::string, PropVariant> ipProps;
+        ipProps["Address"] = addr->address();
+        ipProps["PrefixLength"] = addr->prefixLength();
+        ipProps["Origin"] = originMap.at(addr->origin());
+        ipProps["Type"] = (addr->type() == IP::Protocol::IPv4)
+                              ? "xyz.openbmc_project.Network.IP.Protocol.IPv4"
+                              : "xyz.openbmc_project.Network.IP.Protocol.IPv6";
+
+        result[addr->getObjPath()]["xyz.openbmc_project.Network.IP"] = ipProps;
+    }
+
+    return result;
+}
+
 const sdbusplus::vtable::vtable_t HostInterface::vtable[] = {
     sdbusplus::vtable::start(),
 

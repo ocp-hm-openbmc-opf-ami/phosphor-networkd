@@ -66,7 +66,8 @@ int main()
     stdplus::Pinned bus = sdbusplus::bus::new_default();
     sdbusplus::server::manager_t objManager(bus, DEFAULT_OBJPATH);
 
-    stdplus::Pinned<TimerExecutor> reload(event, std::chrono::seconds(3));
+    stdplus::Pinned<TimerExecutor> reload(
+        event, std::chrono::seconds(NETWORK_DELAYED_RELOAD_TIMEOUT));
     stdplus::Pinned<Manager> manager(bus, reload, DEFAULT_OBJPATH,
                                      "/etc/systemd/network");
     netlink::Server svr(event, manager);
